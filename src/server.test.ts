@@ -31,14 +31,14 @@ test("tool modes expose the expected host-facing tool surface", async (t) => {
       mode: "claude",
       expected: [
         "open_workspace", "read", "write", "edit", "bash", "show_changes",
-        "job_start", "job_status", "job_logs", "job_wait", "job_cancel",
+        "job_start", "job_list", "job_status", "job_logs", "job_wait", "job_cancel",
       ],
     },
     {
       mode: "codex",
       expected: [
         "open_workspace", "read", "apply_patch", "exec_command", "write_stdin", "show_changes",
-        "job_start", "job_status", "job_logs", "job_wait", "job_cancel",
+        "job_start", "job_list", "job_status", "job_logs", "job_wait", "job_cancel",
       ],
     },
   ];
@@ -80,13 +80,61 @@ test("all durable job operations require workspace authorization", async (t) => 
     await t.test(toolMode, async (nested) => {
       const context = await fixture(nested, { toolMode, uiEnabled: false });
       const tools = await context.client.listTools();
-      for (const name of ["job_start", "job_status", "job_logs", "job_wait", "job_cancel"]) {
+      for (const name of ["job_start", "job_list", "job_status", "job_logs", "job_wait", "job_cancel"]) {
         const tool = tools.tools.find((candidate) => candidate.name === name);
         assert.ok(tool, `${name} should be registered`);
         assert.ok(tool.inputSchema.required?.includes("workspace_id"), `${name} should require workspace_id`);
       }
     });
   }
+});
+
+test("durable job MCP replay and list expose request metadata without payloads", async (t) => {
+  const context = await fixture(t, { toolMode: "codex", uiEnabled: false });
+  const workspaceId = structuredContent(await callOpen(context.client, context.project)).workspace_id;
+  assert.equal(typeof workspaceId, "string");
+  const arguments_ = {
+    workspace_id: workspaceId,
+    command: "printf mcp-contract",
+    request_id: "mcp-request-one",
+    input_identity: "candidate-one",
+  };
+  const started = structuredContent(await context.client.callTool({
+    name: "job_start",
+    arguments: arguments_,
+  }));
+  const replayed = structuredContent(await context.client.callTool({
+    name: "job_start",
+    arguments: arguments_,
+  }));
+  assert.equal(replayed.job_id, started.job_id);
+  assert.equal(started.request_id, "mcp-request-one");
+  assert.equal(started.input_identity, "candidate-one");
+  assert.ok(recordValue(started.process_observation).checked_at);
+
+  const listed = structuredContent(await context.client.callTool({
+    name: "job_list",
+    arguments: { workspace_id: workspaceId, request_id: "mcp-request-one", limit: 1 },
+  }));
+  assert.equal(listed.has_more, false);
+  const jobs = listed.jobs as Array<Record<string, unknown>>;
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0]?.job_id, started.job_id);
+  assert.equal("command" in jobs[0]!, false);
+  assert.equal("env" in jobs[0]!, false);
+  assert.equal("logs" in jobs[0]!, false);
+
+  const conflict = await context.client.callTool({
+    name: "job_start",
+    arguments: { ...arguments_, command: "printf conflict" },
+  });
+  assert.equal(conflict.isError, true);
+  assert.match(JSON.stringify(conflict.content), /DURABLE_JOB_REQUEST_CONFLICT/);
+  const invalid = await context.client.callTool({
+    name: "job_list",
+    arguments: { workspace_id: workspaceId, request_id: "" },
+  });
+  assert.equal(invalid.isError, true);
 });
 
 test("Codex process tools bound model-facing yield windows to 12 seconds", async (t) => {

@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const workspaceSessions = sqliteTable(
@@ -213,10 +214,17 @@ export const durableJobs = sqliteTable(
     cancellationVerifiedAt: integer("cancellation_verified_at"),
     error: text("error"),
     result: text("result"),
+    requestId: text("request_id"),
+    inputIdentity: text("input_identity"),
+    payloadFingerprint: text("payload_fingerprint"),
   },
   (table) => [
     index("durable_jobs_workspace_root_idx").on(table.workspaceRoot, table.createdAt),
     index("durable_jobs_status_idx").on(table.status, table.createdAt),
+    uniqueIndex("durable_jobs_root_request_idx")
+      .on(table.workspaceRoot, table.requestId)
+      .where(sql`${table.requestId} is not null`),
+    index("durable_jobs_root_created_idx").on(table.workspaceRoot, table.createdAt, table.id),
   ],
 );
 

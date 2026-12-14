@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { access, readFile, rm } from "node:fs/promises";
-import { mkdtempSync } from "node:fs";
+import { access, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import Database from "better-sqlite3";
 import {
   DurableJobManager,
   type ProcessProbeResult,
 } from "./durable-jobs.js";
+import { databasePath, openDatabase } from "./db/client.js";
 
 test("durable job starts immediately, completes, and exposes logs and exit code", async (t) => {
   const fixture = managerFixture(t);
@@ -53,6 +55,250 @@ test("a new manager recovers a detached job from the main state DB and completio
   assert.match((await second.logs(started.id, root)).content, /survived/);
 });
 
+test("same request is atomic across managers, replayable, and conflicts fail before execution", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "devspace-durable-dedup-"));
+  const first = new DurableJobManager(root, { probeProcess: stableTestProbe });
+  const second = new DurableJobManager(root, { probeProcess: stableTestProbe });
+  const effect = join(root, "effect.txt");
+  t.after(async () => {
+    first.close();
+    second.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const input = {
+    ...startInput(root, `printf 'once\\n' >> '${effect}'`),
+    requestId: "request-one",
+    inputIdentity: "candidate-one",
+  };
+
+  const [left, right] = await Promise.all([first.start(input), second.start(input)]);
+  assert.equal(left.id, right.id);
+  const terminal = await waitForTerminal(first, left.id, root);
+  assert.equal(terminal.status, "succeeded");
+  assert.equal(await readFile(effect, "utf8"), "once\n");
+
+  const replayed = await second.start(input);
+  assert.equal(replayed.id, left.id);
+  assert.equal(await readFile(effect, "utf8"), "once\n");
+  await assert.rejects(
+    second.start({ ...input, command: `printf 'twice\\n' >> '${effect}'` }),
+    /DURABLE_JOB_REQUEST_CONFLICT/,
+  );
+  assert.equal(await readFile(effect, "utf8"), "once\n");
+
+  const found = await second.list(root, { requestId: "request-one" });
+  assert.equal(found.hasMore, false);
+  assert.equal(found.jobs.length, 1);
+  assert.equal(found.jobs[0]?.id, left.id);
+  assert.equal(found.jobs[0]?.requestId, "request-one");
+  assert.equal(found.jobs[0]?.inputIdentity, "candidate-one");
+});
+
+test("canonical root and cwd aliases converge while explicit env overrides participate in identity", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "devspace-durable-canonical-"));
+  const workspace = join(stateDir, "workspace");
+  const alias = join(stateDir, "workspace-alias");
+  mkdirSync(workspace);
+  symlinkSync(workspace, alias);
+  const manager = new DurableJobManager(stateDir, { probeProcess: stableTestProbe });
+  t.after(async () => {
+    manager.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  const first = await manager.start({
+    ...startInput(workspace, "printf done"),
+    requestId: "canonical-request",
+    env: { EXPLICIT_VALUE: "one" },
+  });
+  const replay = await manager.start({
+    ...startInput(alias, "printf done"),
+    requestId: "canonical-request",
+    env: { EXPLICIT_VALUE: "one" },
+  });
+  assert.equal(replay.id, first.id);
+  await assert.rejects(
+    manager.start({
+      ...startInput(alias, "printf done"),
+      requestId: "canonical-request",
+      env: { EXPLICIT_VALUE: "two" },
+    }),
+    /DURABLE_JOB_REQUEST_CONFLICT/,
+  );
+});
+
+test("schema 11 durable job data survives the coordination migration", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "devspace-durable-migration-"));
+  const canonicalStateDir = realpathSync.native(stateDir);
+  t.after(async () => rm(stateDir, { recursive: true, force: true }));
+  const initialized = openDatabase(stateDir);
+  initialized.sqlite.prepare(`
+    insert into durable_jobs (
+      id, workspace_id, workspace_root, command, working_directory,
+      status, log_path, marker_path, created_at, started_at, ended_at,
+      max_runtime_seconds
+    ) values ('job_legacy', 'workspace-legacy', ?, 'printf legacy', ?,
+      'succeeded', ?, ?, 1, 1, 2, 60)
+  `).run(
+    canonicalStateDir,
+    canonicalStateDir,
+    join(canonicalStateDir, "legacy.log"),
+    join(canonicalStateDir, "legacy.exit"),
+  );
+  initialized.sqlite.exec(`
+    drop index durable_jobs_root_request_idx;
+    drop index durable_jobs_root_created_idx;
+    alter table durable_jobs drop column request_id;
+    alter table durable_jobs drop column input_identity;
+    alter table durable_jobs drop column payload_fingerprint;
+    delete from devspace_schema_migrations where version = 12;
+  `);
+  initialized.close();
+
+  const manager = new DurableJobManager(stateDir, { probeProcess: stableTestProbe });
+  const listed = await manager.list(stateDir);
+  assert.equal(listed.jobs.some((job) => job.id === "job_legacy"), true);
+  manager.close();
+  const migrated = new Database(databasePath(stateDir), { readonly: true });
+  const migration = migrated.prepare(
+    "select name from devspace_schema_migrations where version = 12",
+  ).get() as { name: string };
+  assert.equal(migration.name, "durable-job-coordination");
+  const columns = migrated.prepare("pragma table_info(durable_jobs)").all() as Array<{ name: string }>;
+  assert.ok(columns.some(({ name }) => name === "request_id"));
+  assert.equal(
+    (migrated.prepare("select count(*) as count from durable_jobs where id = 'job_legacy'").get() as { count: number }).count,
+    1,
+  );
+  migrated.close();
+});
+
+test("request scope stays per canonical root and legacy unkeyed starts remain distinct", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "devspace-durable-scope-"));
+  const leftRoot = join(stateDir, "left");
+  const rightRoot = join(stateDir, "right");
+  mkdirSync(leftRoot);
+  mkdirSync(rightRoot);
+  const manager = new DurableJobManager(stateDir, { probeProcess: stableTestProbe });
+  t.after(async () => {
+    manager.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  const left = await manager.start({ ...startInput(leftRoot, "printf left"), requestId: "shared" });
+  const right = await manager.start({ ...startInput(rightRoot, "printf right"), requestId: "shared" });
+  assert.notEqual(left.id, right.id);
+  const unkeyedOne = await manager.start(startInput(leftRoot, "printf legacy"));
+  const unkeyedTwo = await manager.start(startInput(leftRoot, "printf legacy"));
+  assert.notEqual(unkeyedOne.id, unkeyedTwo.id);
+  const page = await manager.list(leftRoot, { limit: 1 });
+  assert.equal(page.jobs.length, 1);
+  assert.equal(page.hasMore, true);
+});
+
+test("status-filtered list reconciles the root before filtering and limiting", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "devspace-durable-list-reconcile-"));
+  const canonicalRoot = realpathSync.native(stateDir);
+  const foreignRoot = join(canonicalRoot, "foreign");
+  mkdirSync(foreignRoot);
+  const manager = new DurableJobManager(stateDir, { probeProcess: stableTestProbe });
+  t.after(async () => {
+    manager.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  const now = Date.now();
+  const completedMarker = join(canonicalRoot, "completed.exit");
+  const foreignMarker = join(canonicalRoot, "foreign.exit");
+  await writeFile(completedMarker, JSON.stringify({ exitCode: 0, signal: null, endedAt: now }));
+  await writeFile(foreignMarker, JSON.stringify({ exitCode: 0, signal: null, endedAt: now }));
+  const database = new Database(databasePath(stateDir));
+  insertTestRunningJob(database, {
+    id: "job_completed_newest",
+    workspaceRoot: canonicalRoot,
+    markerPath: completedMarker,
+    pid: 301,
+    createdAt: now,
+    startedAt: now,
+  });
+  insertTestRunningJob(database, {
+    id: "job_running_beyond_old_limit",
+    workspaceRoot: canonicalRoot,
+    markerPath: join(canonicalRoot, "running-newer.exit"),
+    pid: 302,
+    createdAt: now - 1,
+    startedAt: now,
+  });
+  insertTestRunningJob(database, {
+    id: "job_running_has_more",
+    workspaceRoot: canonicalRoot,
+    markerPath: join(canonicalRoot, "running-older.exit"),
+    pid: 303,
+    createdAt: now - 2,
+    startedAt: now,
+  });
+  insertTestRunningJob(database, {
+    id: "job_foreign_completed",
+    workspaceRoot: foreignRoot,
+    markerPath: foreignMarker,
+    pid: 401,
+    createdAt: now + 1,
+    startedAt: now,
+  });
+  database.close();
+
+  const succeeded = await manager.list(canonicalRoot, { status: "succeeded", limit: 1 });
+  assert.deepEqual(succeeded.jobs.map(({ id }) => id), ["job_completed_newest"]);
+  assert.equal(succeeded.hasMore, false);
+
+  const running = await manager.list(canonicalRoot, { status: "running", limit: 1 });
+  assert.deepEqual(running.jobs.map(({ id }) => id), ["job_running_beyond_old_limit"]);
+  assert.equal(running.jobs[0]?.status, "running");
+  assert.equal(running.hasMore, true);
+
+  const verification = new Database(databasePath(stateDir), { readonly: true });
+  const foreign = verification.prepare("select status from durable_jobs where id = ?")
+    .get("job_foreign_completed") as { status: string };
+  assert.equal(foreign.status, "running");
+  verification.close();
+});
+
+test("deadline enforcement returns the latest unknown process observation", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "devspace-durable-deadline-observation-"));
+  let probes = 0;
+  let signals = 0;
+  const manager = new DurableJobManager(stateDir, {
+    probeProcess: (pid) => {
+      probes += 1;
+      return probes === 1
+        ? aliveIdentity(pid, "test-process-start")
+        : { state: "unknown", error: "fixture probe unavailable" };
+    },
+    signalProcessGroup: () => { signals += 1; },
+  });
+  t.after(async () => {
+    manager.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  const canonicalRoot = realpathSync.native(stateDir);
+  const database = new Database(databasePath(stateDir));
+  insertTestRunningJob(database, {
+    id: "job_over_deadline",
+    workspaceRoot: canonicalRoot,
+    markerPath: join(canonicalRoot, "missing.exit"),
+    pid: 501,
+    createdAt: 1,
+    startedAt: 1,
+    maxRuntimeSeconds: 1,
+  });
+  database.close();
+
+  const job = await manager.status("job_over_deadline", canonicalRoot);
+  assert.equal(job.status, "running");
+  assert.equal(job.processObservation.state, "unknown");
+  assert.equal(job.processObservation.error, "fixture probe unavailable");
+  assert.ok(job.processObservation.checkedAt > 0);
+  assert.equal(probes, 2);
+  assert.equal(signals, 0);
+});
+
 test("mismatched process identity fails closed and sends no signal", async (t) => {
   let mismatch = false;
   const signals: string[] = [];
@@ -66,6 +312,7 @@ test("mismatched process identity fails closed and sends no signal", async (t) =
   const cancelled = await fixture.manager.cancel(started.id, fixture.root);
   assert.equal(cancelled.cancelled, false);
   assert.equal(cancelled.job.status, "failed");
+  assert.equal(cancelled.job.processObservation.state, "gone");
   assert.deepEqual(signals, []);
 });
 
@@ -154,6 +401,9 @@ test("signal failure and unknown identity never report cancelled", async (t) => 
     assert.equal(result.cancelled, false);
     assert.notEqual(result.job.status, "cancelled");
     assert.equal(signals, 0);
+    assert.equal(result.job.processObservation.state, "unknown");
+    assert.match(result.job.processObservation.error ?? "", /probe unavailable/);
+    assert.ok(result.job.processObservation.checkedAt > 0);
   });
 });
 
@@ -261,6 +511,39 @@ function aliveIdentity(pid: number, startSignature: string): ProcessProbeResult 
 
 function stableTestProbe(pid: number): ProcessProbeResult {
   return aliveIdentity(pid, "test-process-start");
+}
+
+function insertTestRunningJob(
+  database: Database.Database,
+  input: {
+    id: string;
+    workspaceRoot: string;
+    markerPath: string;
+    pid: number;
+    createdAt: number;
+    startedAt: number;
+    maxRuntimeSeconds?: number;
+  },
+): void {
+  database.prepare(`
+    insert into durable_jobs (
+      id, workspace_id, workspace_root, command, working_directory,
+      pid, pgid, process_identity, status, log_path, marker_path,
+      created_at, started_at, max_runtime_seconds
+    ) values (?, 'workspace-test', ?, 'test command', ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)
+  `).run(
+    input.id,
+    input.workspaceRoot,
+    input.workspaceRoot,
+    input.pid,
+    input.pid,
+    JSON.stringify({ pid: input.pid, pgid: input.pid, startSignature: "test-process-start" }),
+    join(input.workspaceRoot, `${input.id}.log`),
+    input.markerPath,
+    input.createdAt,
+    input.startedAt,
+    input.maxRuntimeSeconds ?? 86_400,
+  );
 }
 
 async function waitForTerminal(

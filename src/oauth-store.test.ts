@@ -56,6 +56,7 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 9, name: "local-agent-usage-metering" },
       { version: 10, name: "phase1-local-agent-compatibility" },
       { version: 11, name: "durable-jobs" },
+      { version: 12, name: "durable-job-coordination" },
     ]);
   } finally {
     database.close();

@@ -1,5 +1,5 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -7,15 +7,24 @@ import {
   openSync,
   readFileSync,
   readSync,
+  realpathSync,
   statSync,
+  unlinkSync,
   watch,
   writeFileSync,
   type FSWatcher,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
 
 export type DurableJobStatus = "running" | "succeeded" | "failed" | "cancelled";
+export type ProcessObservationState = "alive" | "gone" | "unknown" | "terminal" | "not_started";
+
+export interface ProcessObservation {
+  state: ProcessObservationState;
+  checkedAt: number;
+  error: string | null;
+}
 
 export interface ProcessIdentity {
   pid: number;
@@ -56,6 +65,14 @@ export interface DurableJobRecord {
   cancellationVerifiedAt: number | null;
   error: string | null;
   result: string | null;
+  requestId: string | null;
+  inputIdentity: string | null;
+  processObservation: ProcessObservation;
+}
+
+export interface DurableJobListResult {
+  jobs: DurableJobRecord[];
+  hasMore: boolean;
 }
 
 export interface JobLogsResult {
@@ -90,6 +107,9 @@ interface RawJobRow {
   cancellation_verified_at: number | null;
   error: string | null;
   result: string | null;
+  request_id: string | null;
+  input_identity: string | null;
+  payload_fingerprint: string | null;
 }
 
 interface CompletionMarker {
@@ -101,6 +121,20 @@ interface CompletionMarker {
 const DEFAULT_MAX_RUNTIME_SECONDS = 86_400;
 const MAX_LOG_BYTES = 512 * 1024;
 const WAIT_TAIL_BYTES = 8 * 1024;
+const MAX_REQUEST_ID_LENGTH = 128;
+const MAX_INPUT_IDENTITY_LENGTH = 256;
+
+interface NormalizedStartInput {
+  workspaceId: string;
+  workspaceRoot: string;
+  command: string;
+  workingDirectory: string;
+  maxRuntimeSeconds: number;
+  env?: NodeJS.ProcessEnv;
+  requestId: string | null;
+  inputIdentity: string | null;
+  payloadFingerprint: string | null;
+}
 
 export class DurableJobManager {
   private readonly database: DatabaseHandle;
@@ -157,6 +191,8 @@ export class DurableJobManager {
     workingDirectory: string;
     maxRuntimeSeconds?: number;
     env?: NodeJS.ProcessEnv;
+    requestId?: string;
+    inputIdentity?: string;
   }): Promise<DurableJobRecord> {
     await this.ready;
     this.assertOpen();
@@ -164,21 +200,23 @@ export class DurableJobManager {
       throw new Error("Durable jobs are not supported on Windows yet.");
     }
 
+    const normalized = normalizeStartInput(input);
+
     const id = `job_${randomUUID().replaceAll("-", "")}`;
     const logPath = join(this.logsDir, `${id}.log`);
     const markerPath = join(this.metaDir, `${id}.exit`);
     const launchPath = join(this.metaDir, `${id}.launch`);
     const abortPath = join(this.metaDir, `${id}.abort`);
     const now = Date.now();
-    const maxRuntimeSeconds = input.maxRuntimeSeconds ?? DEFAULT_MAX_RUNTIME_SECONDS;
+    const maxRuntimeSeconds = normalized.maxRuntimeSeconds;
     const outputFd = openSync(logPath, "a", 0o600);
-    const script = detachedScript(input.command, markerPath, launchPath, abortPath);
+    const script = detachedScript(normalized.command, markerPath, launchPath, abortPath);
     let child: ChildProcess;
 
     try {
       child = spawn("bash", ["-c", script], {
-        cwd: input.workingDirectory,
-        env: { ...process.env, ...input.env, DEVSPACE_JOB_ID: id },
+        cwd: normalized.workingDirectory,
+        env: { ...process.env, ...normalized.env, DEVSPACE_JOB_ID: id },
         detached: true,
         stdio: ["ignore", outputFd, outputFd],
       });
@@ -186,18 +224,34 @@ export class DurableJobManager {
       closeSync(outputFd);
     }
 
-    const pid = child.pid;
-    if (!pid) {
-      throw new Error("Failed to start durable job: detached process has no PID.");
-    }
-
     const spawned = await waitForSpawn(child);
-    if (spawned instanceof Error) {
-      this.insertFailedStart({ id, input, logPath, markerPath, now, maxRuntimeSeconds, error: spawned.message });
-      return this.authorizedRow(id, input.workspaceRoot);
+    const pid = child.pid;
+    if (spawned instanceof Error || !pid) {
+      const error = spawned instanceof Error
+        ? spawned.message
+        : "Failed to start durable job: detached process has no PID.";
+      let claim: { kind: "inserted" } | { kind: "existing"; id: string };
+      try {
+        claim = this.claimFailedStart({ id, input: normalized, logPath, markerPath, now, error });
+      } catch (claimError) {
+        child.unref();
+        await cleanupLosingCandidate(child, { logPath, markerPath, launchPath, abortPath });
+        throw claimError;
+      }
+      child.unref();
+      if (claim.kind === "existing") {
+        await cleanupLosingCandidate(child, { logPath, markerPath, launchPath, abortPath });
+        return this.status(claim.id, normalized.workspaceRoot);
+      }
+      return this.authorizedRow(id, normalized.workspaceRoot, notStartedObservation(error));
     }
 
-    const probed = await this.probe(pid);
+    let probed: ProcessProbeResult;
+    try {
+      probed = await this.probe(pid);
+    } catch (error) {
+      probed = { state: "unknown", error: errorMessage(error) };
+    }
     if (probed.state !== "alive" || probed.identity.pid !== pid || probed.identity.pgid !== pid) {
       writeFileSync(abortPath, "abort\n", { mode: 0o600 });
       const error = probed.state === "unknown"
@@ -205,48 +259,119 @@ export class DurableJobManager {
         : probed.state === "gone"
           ? "Detached process exited before its identity could be established."
           : "Detached process did not create its own process group.";
-      this.insertFailedStart({ id, input, logPath, markerPath, now, maxRuntimeSeconds, error });
+      let claim: { kind: "inserted" } | { kind: "existing"; id: string };
+      try {
+        claim = this.claimFailedStart({ id, input: normalized, logPath, markerPath, now, error });
+      } catch (claimError) {
+        child.unref();
+        await cleanupLosingCandidate(child, { logPath, markerPath, launchPath, abortPath });
+        throw claimError;
+      }
       child.unref();
-      return this.authorizedRow(id, input.workspaceRoot);
+      if (claim.kind === "existing") {
+        await cleanupLosingCandidate(child, { logPath, markerPath, launchPath, abortPath });
+        return this.status(claim.id, normalized.workspaceRoot);
+      }
+      return this.authorizedRow(id, normalized.workspaceRoot, notStartedObservation(error));
     }
 
-    this.database.sqlite.prepare(`
-      insert into durable_jobs (
-        id, workspace_id, workspace_root, command, working_directory,
-        pid, pgid, process_identity, status, exit_code, signal,
-        log_path, marker_path, created_at, started_at, ended_at,
-        max_runtime_seconds, cancellation_requested_at,
-        cancellation_signal_sent_at, cancellation_verified_at, error, result
-      ) values (?, ?, ?, ?, ?, ?, ?, ?, 'running', null, null, ?, ?, ?, ?, null, ?, null, null, null, null, null)
-    `).run(
-      id,
-      input.workspaceId,
-      input.workspaceRoot,
-      input.command,
-      input.workingDirectory,
-      pid,
-      probed.identity.pgid,
-      JSON.stringify(probed.identity),
-      logPath,
-      markerPath,
-      now,
-      now,
-      maxRuntimeSeconds,
-    );
+    let claim: { kind: "inserted" } | { kind: "existing"; id: string };
+    try {
+      claim = this.claimRunningStart({
+        id,
+        input: normalized,
+        logPath,
+        markerPath,
+        now,
+        pid,
+        identity: probed.identity,
+      });
+    } catch (error) {
+      writeFileSync(abortPath, "abort\n", { mode: 0o600 });
+      child.unref();
+      await cleanupLosingCandidate(child, { logPath, markerPath, launchPath, abortPath });
+      throw error;
+    }
+    if (claim.kind === "existing") {
+      writeFileSync(abortPath, "abort\n", { mode: 0o600 });
+      child.unref();
+      await cleanupLosingCandidate(child, { logPath, markerPath, launchPath, abortPath });
+      return this.status(claim.id, normalized.workspaceRoot);
+    }
 
     child.once("close", () => void this.handleChildClose(id));
     child.once("error", (error) => void this.failRunningJob(id, `Detached process error: ${error.message}`));
     child.unref();
     writeFileSync(launchPath, "launch\n", { mode: 0o600 });
     this.scheduleRuntime(id, now + maxRuntimeSeconds * 1_000);
-    return this.authorizedRow(id, input.workspaceRoot);
+    return this.authorizedRow(id, normalized.workspaceRoot, {
+      state: "alive",
+      checkedAt: Date.now(),
+      error: null,
+    });
   }
 
   async status(id: string, workspaceRoot: string): Promise<DurableJobRecord> {
     await this.ready;
-    this.authorizedRow(id, workspaceRoot);
-    await this.reconcileOne(id);
-    return this.authorizedRow(id, workspaceRoot);
+    const canonicalRoot = canonicalPath(workspaceRoot);
+    this.authorizedRow(id, canonicalRoot);
+    const observation = await this.reconcileOne(id);
+    return this.authorizedRow(id, canonicalRoot, observation);
+  }
+
+  async list(
+    workspaceRoot: string,
+    options: { requestId?: string; status?: DurableJobStatus; limit?: number } = {},
+  ): Promise<DurableJobListResult> {
+    await this.ready;
+    this.assertOpen();
+    const canonicalRoot = canonicalPath(workspaceRoot);
+    if (options.requestId !== undefined) validateIdentity("requestId", options.requestId, MAX_REQUEST_ID_LENGTH);
+    const limit = Math.min(Math.max(Math.trunc(options.limit ?? 20), 1), 100);
+    const conditions = ["workspace_root = ?"];
+    const parameters: Array<string | number> = [canonicalRoot];
+    if (options.requestId !== undefined) {
+      conditions.push("request_id = ?");
+      parameters.push(options.requestId);
+    }
+    if (options.status !== undefined) {
+      if (!["running", "succeeded", "failed", "cancelled"].includes(options.status)) {
+        throw new Error(`Invalid durable job status ${JSON.stringify(options.status)}.`);
+      }
+    }
+    const observations = new Map<string, ProcessObservation>();
+    if (options.status !== undefined) {
+      const reconciliationConditions = ["workspace_root = ?", "status = 'running'"];
+      const reconciliationParameters: string[] = [canonicalRoot];
+      if (options.requestId !== undefined) {
+        reconciliationConditions.push("request_id = ?");
+        reconciliationParameters.push(options.requestId);
+      }
+      const runningRows = this.database.sqlite.prepare(`
+        select id from durable_jobs
+        where ${reconciliationConditions.join(" and ")}
+      `).all(...reconciliationParameters) as Array<{ id: string }>;
+      for (const row of runningRows) {
+        observations.set(row.id, await this.reconcileOne(row.id));
+      }
+    }
+    if (options.status !== undefined) {
+      conditions.push("status = ?");
+      parameters.push(options.status);
+    }
+    const rows = this.database.sqlite.prepare(`
+      select * from durable_jobs
+      where ${conditions.join(" and ")}
+      order by created_at desc, id desc
+      limit ?
+    `).all(...parameters, limit + 1) as RawJobRow[];
+    const selected = rows.slice(0, limit);
+    const jobs: DurableJobRecord[] = [];
+    for (const row of selected) {
+      const observation = observations.get(row.id) ?? await this.reconcileOne(row.id);
+      jobs.push(this.authorizedRow(row.id, canonicalRoot, observation));
+    }
+    return { jobs, hasMore: rows.length > limit };
   }
 
   async logs(
@@ -421,34 +546,49 @@ export class DurableJobManager {
     }
   }
 
-  private async reconcileOne(id: string): Promise<void> {
-    if (await this.consumeCompletionMarker(id)) return;
+  private async reconcileOne(id: string): Promise<ProcessObservation> {
+    const checkedAt = Date.now();
+    if (await this.consumeCompletionMarker(id)) return terminalObservation(this.rawRow(id), checkedAt);
     const row = this.rawRowOrUndefined(id);
-    if (!row || row.status !== "running") return;
+    if (!row) return { state: "unknown", checkedAt, error: "Durable job record is unavailable." };
+    if (row.status !== "running") return terminalObservation(row, checkedAt);
     const match = await this.matchStoredIdentity(row);
     if (match.state === "gone" || match.state === "mismatch") {
       if (row.cancellation_signal_sent_at !== null) this.markCancelled(id);
       else await this.failRunningJob(id, "Process ended without a completion marker or its identity changed.");
       this.notify(id);
-      return;
+      return {
+        state: "gone",
+        checkedAt,
+        error: match.state === "mismatch" ? "Stored process identity no longer matches the current PID." : null,
+      };
     }
-    if (match.state === "unknown") return;
+    if (match.state === "unknown") {
+      return { state: "unknown", checkedAt, error: match.error };
+    }
     // A server crash can occur after the durable row is committed but before
     // the parent releases the launch gate. Once the persisted identity is
     // verified, a restarted manager can safely release that same job.
     this.releaseLaunchGate(id);
     const deadline = (row.started_at ?? row.created_at) + row.max_runtime_seconds * 1_000;
-    if (Date.now() >= deadline) await this.enforceRuntimeLimit(row);
-    else this.scheduleRuntime(id, deadline);
+    if (Date.now() >= deadline) {
+      return this.enforceRuntimeLimit(row);
+    } else this.scheduleRuntime(id, deadline);
+    return { state: "alive", checkedAt, error: null };
   }
 
-  private async enforceRuntimeLimit(row: RawJobRow): Promise<void> {
+  private async enforceRuntimeLimit(row: RawJobRow): Promise<ProcessObservation> {
     const match = await this.matchStoredIdentity(row);
-    if (match.state !== "match") {
-      if (match.state === "gone" || match.state === "mismatch") {
-        await this.failRunningJob(row.id, "Job exceeded its maximum runtime and the original process is no longer present.");
-      }
-      return;
+    if (match.state === "gone" || match.state === "mismatch") {
+      await this.failRunningJob(row.id, "Job exceeded its maximum runtime and the original process is no longer present.");
+      return {
+        state: "gone",
+        checkedAt: Date.now(),
+        error: match.state === "mismatch" ? "Stored process identity no longer matches the current PID." : null,
+      };
+    }
+    if (match.state === "unknown") {
+      return { state: "unknown", checkedAt: Date.now(), error: match.error };
     }
     try {
       this.sendSignal(match.identity.pgid, "SIGTERM");
@@ -457,12 +597,12 @@ export class DurableJobManager {
         `Job exceeded its maximum runtime, but termination failed: ${errorMessage(error)}`,
         row.id,
       );
-      return;
+      return { state: "alive", checkedAt: Date.now(), error: null };
     }
     await this.waitForEvent(row.id, this.terminationGraceMs);
     if (await this.consumeCompletionMarker(row.id, "Job exceeded its maximum runtime.")) {
       this.notify(row.id);
-      return;
+      return terminalObservation(this.rawRow(row.id), Date.now());
     }
     const after = await this.matchStoredIdentity(this.rawRow(row.id));
     if (after.state === "match") {
@@ -473,15 +613,26 @@ export class DurableJobManager {
           `Job exceeded its maximum runtime, but escalation failed: ${errorMessage(error)}`,
           row.id,
         );
-        return;
+        return { state: "alive", checkedAt: Date.now(), error: null };
       }
     }
     await this.waitForEvent(row.id, 1_000);
-    await this.consumeCompletionMarker(row.id, "Job exceeded its maximum runtime.");
+    if (await this.consumeCompletionMarker(row.id, "Job exceeded its maximum runtime.")) {
+      return terminalObservation(this.rawRow(row.id), Date.now());
+    }
     const final = await this.matchStoredIdentity(this.rawRow(row.id));
     if (final.state === "gone" || final.state === "mismatch") {
       await this.failRunningJob(row.id, "Job exceeded its maximum runtime.");
+      return {
+        state: "gone",
+        checkedAt: Date.now(),
+        error: final.state === "mismatch" ? "Stored process identity no longer matches the current PID." : null,
+      };
     }
+    if (final.state === "unknown") {
+      return { state: "unknown", checkedAt: Date.now(), error: final.error };
+    }
+    return { state: "alive", checkedAt: Date.now(), error: null };
   }
 
   private async consumeCompletionMarker(id: string, forcedError?: string): Promise<boolean> {
@@ -529,7 +680,8 @@ export class DurableJobManager {
 
   private async matchStoredIdentity(row: RawJobRow): Promise<
     | { state: "match"; identity: ProcessIdentity }
-    | { state: "gone" | "mismatch" }
+    | { state: "gone" }
+    | { state: "mismatch" }
     | { state: "unknown"; error: string }
   > {
     if (!row.pid || !row.process_identity) return { state: "mismatch" };
@@ -569,23 +721,23 @@ export class DurableJobManager {
     }
   }
 
-  private insertFailedStart(input: {
+  private claimFailedStart(input: {
     id: string;
-    input: { workspaceId: string; workspaceRoot: string; command: string; workingDirectory: string };
+    input: NormalizedStartInput;
     logPath: string;
     markerPath: string;
     now: number;
-    maxRuntimeSeconds: number;
     error: string;
-  }): void {
-    this.database.sqlite.prepare(`
+  }): { kind: "inserted" } | { kind: "existing"; id: string } {
+    return this.claimRequest(input.input, () => this.database.sqlite.prepare(`
       insert into durable_jobs (
         id, workspace_id, workspace_root, command, working_directory,
         pid, pgid, process_identity, status, exit_code, signal,
         log_path, marker_path, created_at, started_at, ended_at,
         max_runtime_seconds, cancellation_requested_at,
-        cancellation_signal_sent_at, cancellation_verified_at, error, result
-      ) values (?, ?, ?, ?, ?, null, null, null, 'failed', null, null, ?, ?, ?, ?, ?, ?, null, null, null, ?, null)
+        cancellation_signal_sent_at, cancellation_verified_at, error, result,
+        request_id, input_identity, payload_fingerprint
+      ) values (?, ?, ?, ?, ?, null, null, null, 'failed', null, null, ?, ?, ?, null, ?, ?, null, null, null, ?, null, ?, ?, ?)
     `).run(
       input.id,
       input.input.workspaceId,
@@ -596,18 +748,88 @@ export class DurableJobManager {
       input.markerPath,
       input.now,
       input.now,
-      input.now,
-      input.maxRuntimeSeconds,
+      input.input.maxRuntimeSeconds,
       input.error,
-    );
+      input.input.requestId,
+      input.input.inputIdentity,
+      input.input.payloadFingerprint,
+    ).changes);
   }
 
-  private authorizedRow(id: string, workspaceRoot: string): DurableJobRecord {
+  private claimRunningStart(input: {
+    id: string;
+    input: NormalizedStartInput;
+    logPath: string;
+    markerPath: string;
+    now: number;
+    pid: number;
+    identity: ProcessIdentity;
+  }): { kind: "inserted" } | { kind: "existing"; id: string } {
+    return this.claimRequest(input.input, () => this.database.sqlite.prepare(`
+      insert into durable_jobs (
+        id, workspace_id, workspace_root, command, working_directory,
+        pid, pgid, process_identity, status, exit_code, signal,
+        log_path, marker_path, created_at, started_at, ended_at,
+        max_runtime_seconds, cancellation_requested_at,
+        cancellation_signal_sent_at, cancellation_verified_at, error, result,
+        request_id, input_identity, payload_fingerprint
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, 'running', null, null, ?, ?, ?, ?, null, ?, null, null, null, null, null, ?, ?, ?)
+    `).run(
+      input.id,
+      input.input.workspaceId,
+      input.input.workspaceRoot,
+      input.input.command,
+      input.input.workingDirectory,
+      input.pid,
+      input.identity.pgid,
+      JSON.stringify(input.identity),
+      input.logPath,
+      input.markerPath,
+      input.now,
+      input.now,
+      input.input.maxRuntimeSeconds,
+      input.input.requestId,
+      input.input.inputIdentity,
+      input.input.payloadFingerprint,
+    ).changes);
+  }
+
+  private claimRequest(
+    input: NormalizedStartInput,
+    insert: () => number,
+  ): { kind: "inserted" } | { kind: "existing"; id: string } {
+    const claim = this.database.sqlite.transaction(() => {
+      try {
+        if (insert() > 0) return { kind: "inserted" } as const;
+      } catch (error) {
+        if (!input.requestId || !isUniqueConstraint(error)) throw error;
+      }
+      if (!input.requestId) throw new Error("Failed to persist durable job start.");
+      const existing = this.database.sqlite.prepare(`
+        select id, payload_fingerprint from durable_jobs
+        where workspace_root = ? and request_id = ?
+      `).get(input.workspaceRoot, input.requestId) as { id: string; payload_fingerprint: string | null } | undefined;
+      if (!existing) throw new Error("Failed to resolve concurrent durable job request.");
+      if (existing.payload_fingerprint !== input.payloadFingerprint) {
+        throw new Error(
+          `DURABLE_JOB_REQUEST_CONFLICT: request ID ${JSON.stringify(input.requestId)} already exists with a different payload.`,
+        );
+      }
+      return { kind: "existing", id: existing.id } as const;
+    });
+    return claim.immediate();
+  }
+
+  private authorizedRow(
+    id: string,
+    workspaceRoot: string,
+    observation?: ProcessObservation,
+  ): DurableJobRecord {
     const row = this.rawRowOrUndefined(id);
-    if (!row || row.workspace_root !== workspaceRoot) {
+    if (!row || canonicalPath(row.workspace_root) !== canonicalPath(workspaceRoot)) {
       throw new Error(`Durable job ${id} was not found for this workspace root.`);
     }
-    return toRecord(row);
+    return toRecord(row, observation ?? defaultObservation(row));
   }
 
   private rawRow(id: string): RawJobRow {
@@ -759,7 +981,7 @@ function sameIdentity(left: ProcessIdentity, right: ProcessIdentity): boolean {
     && left.startSignature === right.startSignature;
 }
 
-function toRecord(row: RawJobRow): DurableJobRecord {
+function toRecord(row: RawJobRow, processObservation: ProcessObservation): DurableJobRecord {
   return {
     id: row.id,
     workspaceId: row.workspace_id,
@@ -781,7 +1003,122 @@ function toRecord(row: RawJobRow): DurableJobRecord {
     cancellationVerifiedAt: row.cancellation_verified_at,
     error: row.error,
     result: row.result,
+    requestId: row.request_id,
+    inputIdentity: row.input_identity,
+    processObservation,
   };
+}
+
+function normalizeStartInput(input: {
+  workspaceId: string;
+  workspaceRoot: string;
+  command: string;
+  workingDirectory: string;
+  maxRuntimeSeconds?: number;
+  env?: NodeJS.ProcessEnv;
+  requestId?: string;
+  inputIdentity?: string;
+}): NormalizedStartInput {
+  if (input.requestId !== undefined) validateIdentity("requestId", input.requestId, MAX_REQUEST_ID_LENGTH);
+  if (input.inputIdentity !== undefined) {
+    validateIdentity("inputIdentity", input.inputIdentity, MAX_INPUT_IDENTITY_LENGTH);
+  }
+  const maxRuntimeSeconds = input.maxRuntimeSeconds ?? DEFAULT_MAX_RUNTIME_SECONDS;
+  if (!Number.isInteger(maxRuntimeSeconds) || maxRuntimeSeconds <= 0) {
+    throw new Error("maxRuntimeSeconds must be a positive integer.");
+  }
+  const workspaceRoot = canonicalPath(input.workspaceRoot);
+  const workingDirectory = canonicalPath(input.workingDirectory);
+  const requestId = input.requestId ?? null;
+  const inputIdentity = input.inputIdentity ?? null;
+  const explicitEnv = Object.fromEntries(
+    Object.entries(input.env ?? {})
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, value]) => [key, value ?? null]),
+  );
+  const payloadFingerprint = requestId === null
+    ? null
+    : createHash("sha256").update(JSON.stringify({
+      command: input.command,
+      workingDirectory,
+      maxRuntimeSeconds,
+      inputIdentity,
+      env: explicitEnv,
+    })).digest("hex");
+  return {
+    workspaceId: input.workspaceId,
+    workspaceRoot,
+    command: input.command,
+    workingDirectory,
+    maxRuntimeSeconds,
+    env: input.env,
+    requestId,
+    inputIdentity,
+    payloadFingerprint,
+  };
+}
+
+function validateIdentity(name: string, value: string, maximum: number): void {
+  if (value.length === 0 || value.length > maximum) {
+    throw new Error(`${name} must be non-empty and at most ${maximum} characters.`);
+  }
+}
+
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  try {
+    return realpathSync.native(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+function defaultObservation(row: RawJobRow): ProcessObservation {
+  if (row.status !== "running") return terminalObservation(row, Date.now());
+  return {
+    state: "unknown",
+    checkedAt: Date.now(),
+    error: "Process observation was not performed for this response.",
+  };
+}
+
+function terminalObservation(row: RawJobRow, checkedAt: number): ProcessObservation {
+  return {
+    state: row.started_at === null ? "not_started" : "terminal",
+    checkedAt,
+    error: null,
+  };
+}
+
+function notStartedObservation(error: string): ProcessObservation {
+  return { state: "not_started", checkedAt: Date.now(), error };
+}
+
+function isUniqueConstraint(error: unknown): boolean {
+  return (error as { code?: string }).code === "SQLITE_CONSTRAINT_UNIQUE";
+}
+
+async function cleanupLosingCandidate(
+  child: ChildProcess,
+  paths: { logPath: string; markerPath: string; launchPath: string; abortPath: string },
+): Promise<void> {
+  if (child.exitCode === null && child.signalCode === null) {
+    await Promise.race([
+      new Promise<void>((resolve) => child.once("close", () => resolve())),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 2_000);
+        timer.unref();
+      }),
+    ]);
+  }
+  if (child.exitCode === null && child.signalCode === null) return;
+  for (const path of [paths.logPath, paths.markerPath, paths.launchPath, paths.abortPath]) {
+    try {
+      unlinkSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
 }
 
 function errorMessage(error: unknown): string {

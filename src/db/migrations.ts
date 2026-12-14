@@ -62,6 +62,11 @@ const migrations: Migration[] = [
     name: "durable-jobs",
     up: migrateDurableJobs,
   },
+  {
+    version: 12,
+    name: "durable-job-coordination",
+    up: migrateDurableJobCoordination,
+  },
 ];
 
 const compatibleHistoricalMigrationNames = new Map<number, ReadonlySet<string>>([
@@ -433,9 +438,23 @@ function migrateDurableJobs(sqlite: Database.Database): void {
   `);
 }
 
+function migrateDurableJobCoordination(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "durable_jobs", "request_id", "text");
+  addColumnIfMissing(sqlite, "durable_jobs", "input_identity", "text");
+  addColumnIfMissing(sqlite, "durable_jobs", "payload_fingerprint", "text");
+  sqlite.exec(`
+    create unique index if not exists durable_jobs_root_request_idx
+      on durable_jobs(workspace_root, request_id)
+      where request_id is not null;
+
+    create index if not exists durable_jobs_root_created_idx
+      on durable_jobs(workspace_root, created_at desc, id desc);
+  `);
+}
+
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "local_agent_sessions",
+  table: "workspace_sessions" | "local_agent_sessions" | "durable_jobs",
   column: string,
   definition: string,
 ): void {

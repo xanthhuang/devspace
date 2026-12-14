@@ -23,6 +23,13 @@ const jobStatusSchema = {
   cancellation_verified_at: z.number().int().nullable(),
   error: z.string().nullable(),
   result: z.string().nullable(),
+  request_id: z.string().nullable(),
+  input_identity: z.string().nullable(),
+  process_observation: z.object({
+    state: z.enum(["alive", "gone", "unknown", "terminal", "not_started"]),
+    checked_at: z.number().int(),
+    error: z.string().nullable(),
+  }),
 };
 
 const readOnlyAnnotations = {
@@ -46,11 +53,13 @@ export function registerDurableJobTools(context: ToolRegistrationContext): void 
         command: z.string().min(1).describe("Shell command to execute."),
         working_directory: z.string().optional().describe("Directory relative to the workspace root."),
         max_runtime_seconds: z.number().int().positive().optional().describe("Maximum runtime in seconds. Defaults to 86400."),
+        request_id: z.string().min(1).max(128).optional().describe("Stable execution-intent ID used to safely replay this request within the workspace root."),
+        input_identity: z.string().min(1).max(256).optional().describe("Immutable candidate or input identity included in replay matching."),
       },
       outputSchema: jobStatusSchema,
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, command, working_directory, max_runtime_seconds }) => {
+    async ({ workspace_id, command, working_directory, max_runtime_seconds, request_id, input_identity }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
       const cwd = await workspaces.resolveWorkingDirectory(workspace, working_directory);
       const job = await durableJobs.start({
@@ -59,8 +68,44 @@ export function registerDurableJobTools(context: ToolRegistrationContext): void 
         command,
         workingDirectory: cwd,
         maxRuntimeSeconds: max_runtime_seconds,
+        requestId: request_id,
+        inputIdentity: input_identity,
       });
       return jobResponse(job, `Started durable job ${job.id} with status ${job.status}.`);
+    },
+  );
+
+  server.registerTool(
+    "job_list",
+    {
+      title: "List durable jobs",
+      description: "List bounded durable job metadata for an authorized workspace root, optionally filtered by request ID or status.",
+      inputSchema: {
+        workspace_id: z.string().describe(workspaceIdDescription),
+        request_id: z.string().min(1).max(128).optional().describe("Exact durable request ID."),
+        status: z.enum(["running", "succeeded", "failed", "cancelled"]).optional(),
+        limit: z.number().int().positive().max(100).optional().describe("Maximum jobs to return. Defaults to 20; maximum 100."),
+      },
+      outputSchema: {
+        jobs: z.array(z.object(jobStatusSchema)),
+        has_more: z.boolean(),
+      },
+      annotations: readOnlyAnnotations,
+    },
+    async ({ workspace_id, request_id, status, limit }) => {
+      const workspace = await workspaces.getWorkspace(workspace_id);
+      const listed = await durableJobs.list(workspace.canonicalRoot, {
+        requestId: request_id,
+        status,
+        limit,
+      });
+      return {
+        content: [textBlock(`Found ${listed.jobs.length} durable job${listed.jobs.length === 1 ? "" : "s"}.`)],
+        structuredContent: {
+          jobs: listed.jobs.map(serializeJob),
+          has_more: listed.hasMore,
+        },
+      };
     },
   );
 
@@ -197,6 +242,13 @@ function serializeJob(job: DurableJobRecord) {
     cancellation_verified_at: job.cancellationVerifiedAt,
     error: job.error,
     result: job.result,
+    request_id: job.requestId,
+    input_identity: job.inputIdentity,
+    process_observation: {
+      state: job.processObservation.state,
+      checked_at: job.processObservation.checkedAt,
+      error: job.processObservation.error,
+    },
   };
 }
 
