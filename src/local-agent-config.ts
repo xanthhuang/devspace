@@ -108,7 +108,10 @@ export function providerCommandVariable(provider: LocalAgentProvider): string | 
   }
 }
 
-export function localAgentProviderConfigRevision(config: SubagentsConfig): string {
+export function localAgentProviderConfigRevision(
+  config: SubagentsConfig,
+  providerGate?: string,
+): string {
   const providers = [...config.providers]
     .sort((left, right) => left.id.localeCompare(right.id))
     .map((provider) => ({
@@ -126,6 +129,10 @@ export function localAgentProviderConfigRevision(config: SubagentsConfig): strin
         : {}),
     }));
   return createHash("sha256")
-    .update(JSON.stringify({ enabled: config.enabled, providers }))
+    .update(JSON.stringify({
+      enabled: config.enabled,
+      providers,
+      ...(providerGate ? { providerGate } : {}),
+    }))
     .digest("hex");
 }

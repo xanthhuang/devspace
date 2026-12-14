@@ -10,6 +10,7 @@ import {
 import { LocalAgentManager } from "./local-agent-manager.js";
 import { LocalAgentRuntimePool } from "./local-agent-runtime-pool.js";
 import { LocalAgentStore } from "./local-agent-store.js";
+import { createProviderTurnGate } from "./local-agent-provider-gate.js";
 import {
   localAgentProviderConfigRevision,
   localAgentProviderEnvironment,
@@ -59,11 +60,22 @@ const manager = new LocalAgentManager({
       env: localAgentProviderEnvironment(config.subagents, "codex", process.env),
     }),
   ]),
+  ...(process.env.DEVSPACE_PROVIDER_GATE
+    ? {
+        providerTurnGate: createProviderTurnGate({
+          gateExecutable: process.env.DEVSPACE_PROVIDER_GATE,
+          subagents: config.subagents,
+        }),
+      }
+    : {}),
 });
 const daemon = new LocalAgentDaemon({
   stateDir: paths.stateDir,
   manager,
-  configRevision: localAgentProviderConfigRevision(config.subagents),
+  configRevision: localAgentProviderConfigRevision(
+    config.subagents,
+    process.env.DEVSPACE_PROVIDER_GATE,
+  ),
   onLockAcquired: () => {
     const reconciled = manager.reconcileActiveRuns();
     if (reconciled.isErr()) throw reconciled.error;

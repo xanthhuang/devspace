@@ -501,7 +501,10 @@ export function createLocalAgentClient(
   return new LocalAgentClient({
     configDir: config.configDir,
     stateDir: config.stateDir,
-    configRevision: localAgentProviderConfigRevision(config.subagents),
+    configRevision: localAgentProviderConfigRevision(
+      config.subagents,
+      process.env.DEVSPACE_PROVIDER_GATE,
+    ),
   });
 }
 

@@ -33,6 +33,7 @@ import {
   type LocalAgentWriteMode,
 } from "./local-agent-runtime.js";
 import { LocalAgentRuntimePool } from "./local-agent-runtime-pool.js";
+import type { ProviderTurnGate } from "./local-agent-provider-gate.js";
 import { assertAllowedPath } from "./roots.js";
 import {
   isSubagentProviderEnabled,
@@ -71,6 +72,7 @@ export interface LocalAgentManagerOptions {
   terminalEventsEnabled?: boolean;
   onTerminalEvent?: (event: AgentEventRecord) => void;
   usageMeter?: LocalAgentUsageMeter;
+  providerTurnGate?: ProviderTurnGate;
 }
 
 export type AgentStartError = AgentTargetError | AgentScopeError | AgentConflictError | AgentStoreError;
@@ -107,6 +109,7 @@ export class LocalAgentManager {
   private readonly terminalEventsEnabled: boolean;
   private readonly onTerminalEvent?: (event: AgentEventRecord) => void;
   private readonly usageMeter?: LocalAgentUsageMeter;
+  private readonly providerTurnGate?: ProviderTurnGate;
   private readonly activeTurns = new Map<string, ActiveLocalAgentTurn>();
   private accepting = true;
   private closePromise?: Promise<void>;
@@ -123,6 +126,7 @@ export class LocalAgentManager {
     this.terminalEventsEnabled = options.terminalEventsEnabled ?? false;
     this.onTerminalEvent = options.onTerminalEvent;
     this.usageMeter = options.usageMeter;
+    this.providerTurnGate = options.providerTurnGate;
   }
 
   reconcileActiveRuns(message?: string): BetterResult<number, AgentStoreError> {
@@ -376,6 +380,17 @@ export class LocalAgentManager {
         this.persistRunError(record, turnId, driver.error, startedAt);
         return;
       }
+      let runDriver = driver.value;
+      let generation: string | undefined;
+      if (this.providerTurnGate && (record.provider === "codex" || record.provider === "claude")) {
+        const prepared = await this.providerTurnGate.prepare(record.provider, record.id, turnId);
+        if (prepared.isErr()) {
+          this.persistRunError(record, turnId, prepared.error, startedAt);
+          return;
+        }
+        runDriver = prepared.value.driver;
+        generation = prepared.value.generation;
+      }
       const context: LocalAgentRuntimeContext = {
         agentId: record.id,
         provider: driver.value.provider,
@@ -395,7 +410,12 @@ export class LocalAgentManager {
           if (updated.isErr()) throw updated.error;
         },
       };
-      const result = await this.pool.run(driver.value, context, input.value, callbacks);
+      const result = await this.pool.run(
+        generation ? generationBoundDriver(runDriver, generation) : runDriver,
+        context,
+        input.value,
+        callbacks,
+      );
       if (result.isErr()) {
         const failedCurrent = this.store.getByIdResult(record.id);
         if (failedCurrent.isOk() && failedCurrent.value?.providerSessionId) {
@@ -698,6 +718,15 @@ export class LocalAgentManager {
   ): void {
     this.logger?.(level, event, fields);
   }
+}
+
+function generationBoundDriver(driver: LocalAgentDriver, generation: string): LocalAgentDriver {
+  return {
+    provider: driver.provider,
+    idleTimeoutMs: driver.idleTimeoutMs,
+    runtimeKey: (context) => `${driver.runtimeKey(context)}:generation:${generation}`,
+    createRuntime: (context) => driver.createRuntime(context),
+  };
 }
 
 export function createLocalAgentManager(options: LocalAgentManagerOptions): LocalAgentManager {

@@ -88,6 +88,12 @@ assert.notEqual(
       : provider),
   })),
 );
+
+assert.notEqual(
+  localAgentProviderConfigRevision(config),
+  localAgentProviderConfigRevision(config, "/opt/devspace/provider-gate"),
+  "the opt-in provider gate participates in daemon configuration identity",
+);
 assert.throws(
   () => subagentsConfigSchema.parse({
     enabled: true,
