@@ -310,7 +310,8 @@ export class LocalAgentClient {
       configRevision: this.configRevision,
     }, this.requestTimeoutMs);
     if (statusResponse.isErr() || !statusResponse.value.ok) return Result.err(mismatch);
-    const status = decodeValue(statusResponse.value.result, "hello", decodeDaemonStatus);
+    const status = decodeValue(statusResponse.value.result, "hello", (value) =>
+      protocolVersion === 5 ? decodeDaemonHello(value).status : decodeDaemonStatus(value));
     if (status.isErr()) return status;
     if (status.value.activeTurns > 0) {
       return Result.err(new AgentDaemonProtocolMismatchError({
@@ -338,11 +339,18 @@ export class LocalAgentClient {
       method: "daemon.stop",
       // Older daemons do not support atomic idle replacement. Their existing
       // best-effort upgrade path remains available through the legacy shape.
-      params: protocolVersion === LOCAL_AGENT_DAEMON_PROTOCOL_VERSION
+      params: protocolVersion >= 5
         ? { ifIdle: true }
         : {},
     }, this.requestTimeoutMs);
-    if (stopResponse.isErr() || !stopResponse.value.ok) return Result.err(cause);
+    if (stopResponse.isErr()) return Result.err(cause);
+    if (!stopResponse.value.ok) {
+      if (protocolVersion === 5) {
+        const error = decodeRemoteError(stopResponse.value.error, "daemon.stop");
+        if (error.code === "DAEMON_UNAVAILABLE" && error.retryable) return Result.err(error);
+      }
+      return Result.err(cause);
+    }
 
     const deadline = Date.now() + this.startupTimeoutMs;
     while (Date.now() < deadline) {

@@ -9,6 +9,7 @@ import type { SubagentProviderConfig } from "./local-agent-config.js";
 export interface ParsedLocalAgentRunArgs {
   target: string;
   prompt: string;
+  requestId?: string;
   model?: string;
   effort?: string;
 }
@@ -16,6 +17,7 @@ export interface ParsedLocalAgentRunArgs {
 export interface ParsedLocalAgentContinueArgs {
   agentId: string;
   prompt: string;
+  requestId?: string;
   model?: string;
   effort?: string;
 }
@@ -40,7 +42,7 @@ export type LocalAgentTarget =
 export function parseLocalAgentRunArgs(args: string[]): ParsedLocalAgentRunArgs {
   const parsed = parseAgentPromptArgs(
     args,
-    'Usage: devspace agents run <profile-or-provider> [--model <model>] [--effort <level>] "<prompt>"',
+    'Usage: devspace agents run <profile-or-provider> [--model <model>] [--effort <level>] [--request-id <id>] "<prompt>"',
   );
   return parsed;
 }
@@ -48,9 +50,10 @@ export function parseLocalAgentRunArgs(args: string[]): ParsedLocalAgentRunArgs 
 export function parseLocalAgentContinueArgs(args: string[]): ParsedLocalAgentContinueArgs {
   const parsed = parseAgentPromptArgs(
     args,
-    'Usage: devspace agents continue <id> [--model <model>] [--effort <level>] "<prompt>"',
+    'Usage: devspace agents continue <id> [--model <model>] [--effort <level>] [--request-id <id>] "<prompt>"',
   );
-  return { agentId: parsed.target, prompt: parsed.prompt, model: parsed.model, effort: parsed.effort };
+  const { target, ...input } = parsed;
+  return { agentId: target, ...input };
 }
 
 function parseAgentPromptArgs(
@@ -62,6 +65,7 @@ function parseAgentPromptArgs(
     throw new Error(usage);
   }
 
+  let requestId: string | undefined;
   let model: string | undefined;
   let effort: string | undefined;
   const promptParts: string[] = [];
@@ -74,6 +78,11 @@ function parseAgentPromptArgs(
     }
     if (optionsEnded) {
       promptParts.push(part ?? "");
+      continue;
+    }
+    if (part === "--request-id" || part?.startsWith("--request-id=")) {
+      if (requestId !== undefined) throw new Error("Duplicate --request-id.");
+      requestId = parseOptionValue(part === "--request-id" ? rest[++index] : part.slice("--request-id=".length), "--request-id");
       continue;
     }
     if (part === "--model") {
@@ -109,7 +118,7 @@ function parseAgentPromptArgs(
     throw new Error(usage);
   }
 
-  return { target, prompt, model, effort };
+  return { target, prompt, model, effort, ...(requestId ? { requestId } : {}) };
 }
 
 function parseOptionValue(value: string | undefined, option: string): string {

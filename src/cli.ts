@@ -498,8 +498,8 @@ function printHelp(): void {
       "  devspace show-changes <review-ref> [--json]",
       "  devspace agents targets [--json]  List usable subagent providers and profiles",
       "  devspace agents ls       List subagent sessions",
-      "  devspace agents run <profile-or-provider> [--model <model>] [--effort <level>] <prompt>",
-      "  devspace agents continue <id> [--model <model>] [--effort <level>] <prompt>",
+      "  devspace agents run <profile-or-provider> [--model <model>] [--effort <level>] [--request-id <id>] <prompt>",
+      "  devspace agents continue <id> [--model <model>] [--effort <level>] [--request-id <id>] <prompt>",
       "  devspace agents show <id> [--json]",
       "  devspace agents wait <id>... [--timeout <seconds>] [--json]",
       "  devspace agents usage [--provider <claude|codex>] [--days <n>|--daily|--weekly] [--json]",
@@ -710,6 +710,7 @@ async function runAgentsRun(args: string[], json: boolean): Promise<void> {
     prompt: parsed.prompt,
     workspaceRoot: scope.workspaceRoot,
     workspaceId: scope.workspaceId,
+    requestId: parsed.requestId,
     model: parsed.model,
     effort: parsed.effort,
   });
@@ -729,6 +730,7 @@ async function runAgentsContinue(args: string[], json: boolean): Promise<void> {
   const client = createLocalAgentClient(config);
   const scope = resolveCliWorkspaceContext(config.allowedRoots);
   const result = await client.continue(parsed.agentId, parsed.prompt, {
+    requestId: parsed.requestId,
     model: parsed.model,
     effort: parsed.effort,
   }, scope);
@@ -911,8 +913,8 @@ function printAgentsHelp(): void {
       "",
       "Usage:",
       "  devspace agents ls [--json]",
-      "  devspace agents run <profile-or-provider> [--model <model>] [--effort <level>] [--json] <prompt>",
-      "  devspace agents continue <id> [--model <model>] [--effort <level>] [--json] <prompt>",
+      "  devspace agents run <profile-or-provider> [--model <model>] [--effort <level>] [--request-id <id>] [--json] <prompt>",
+      "  devspace agents continue <id> [--model <model>] [--effort <level>] [--request-id <id>] [--json] <prompt>",
       "  devspace agents show <id> [--json]",
       "  devspace agents wait <id>... [--timeout <seconds>] [--json]",
       "  devspace agents targets [--json]",

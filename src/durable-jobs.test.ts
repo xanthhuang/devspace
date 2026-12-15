@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { access, readFile, rm, writeFile } from "node:fs/promises";
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -194,12 +194,14 @@ test("request scope stays per canonical root and legacy unkeyed starts remain di
   assert.equal(page.hasMore, true);
 });
 
-test("status-filtered list reconciles the root before filtering and limiting", async (t) => {
-  const stateDir = mkdtempSync(join(tmpdir(), "devspace-durable-list-reconcile-"));
+test("list filters persisted status before and after explicit completion reconciliation", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "devspace-durable-list-snapshot-"));
   const canonicalRoot = realpathSync.native(stateDir);
   const foreignRoot = join(canonicalRoot, "foreign");
   mkdirSync(foreignRoot);
-  const manager = new DurableJobManager(stateDir, { probeProcess: stableTestProbe });
+  const manager = new DurableJobManager(stateDir, {
+    probeProcess: (pid) => pid === 301 ? { state: "gone" } : stableTestProbe(pid),
+  });
   t.after(async () => {
     manager.close();
     await rm(stateDir, { recursive: true, force: true });
@@ -242,22 +244,70 @@ test("status-filtered list reconciles the root before filtering and limiting", a
     createdAt: now + 1,
     startedAt: now,
   });
-  database.close();
+  t.after(() => database.close());
+  const snapshot = () => database.prepare("select * from durable_jobs order by id").all();
+  const before = snapshot();
+  const version = database.pragma("data_version", { simple: true });
+  assert.deepEqual(await manager.list(stateDir, { status: "succeeded" }), { jobs: [], hasMore: false });
+  const pending = await manager.list(stateDir, { status: "running", limit: 1 });
+  assert.equal(pending.hasMore, true);
+  assert.equal(pending.jobs[0]?.id, "job_completed_newest");
+  assert.equal(pending.jobs[0]?.status, "running");
+  assert.equal(pending.jobs[0]?.processObservation.state, "gone");
+  assert.deepEqual(snapshot(), before);
+  assert.equal(database.pragma("data_version", { simple: true }), version);
+  assert.deepEqual(readdirSync(join(stateDir, "jobs", "meta")), []);
 
+  const completed = await manager.status("job_completed_newest", canonicalRoot);
+  assert.equal(completed.status, "succeeded");
+  assert.equal(completed.exitCode, 0);
   const succeeded = await manager.list(canonicalRoot, { status: "succeeded", limit: 1 });
   assert.deepEqual(succeeded.jobs.map(({ id }) => id), ["job_completed_newest"]);
   assert.equal(succeeded.hasMore, false);
+  assert.equal(succeeded.jobs[0]?.processObservation.state, "terminal");
 
   const running = await manager.list(canonicalRoot, { status: "running", limit: 1 });
   assert.deepEqual(running.jobs.map(({ id }) => id), ["job_running_beyond_old_limit"]);
   assert.equal(running.jobs[0]?.status, "running");
   assert.equal(running.hasMore, true);
 
-  const verification = new Database(databasePath(stateDir), { readonly: true });
-  const foreign = verification.prepare("select status from durable_jobs where id = ?")
+  const foreign = database.prepare("select status from durable_jobs where id = ?")
     .get("job_foreign_completed") as { status: string };
   assert.equal(foreign.status, "running");
-  verification.close();
+});
+
+test("listing expired and unstarted jobs cannot release, signal or update them", async (t) => {
+  const signals: NodeJS.Signals[] = [];
+  const { root, manager } = managerFixture(t, {
+    signalProcessGroup: (_, signal) => {
+      signals.push(signal);
+      throw new Error("synthetic signal failure");
+    },
+  });
+  const database = new Database(databasePath(root));
+  t.after(() => database.close());
+  for (const [id, pid] of [["expired", 501], ["unstarted", 502]] as const) {
+    insertTestRunningJob(database, {
+      id, pid, workspaceRoot: realpathSync.native(root), markerPath: join(root, id + ".exit"),
+      createdAt: 1, startedAt: 1, maxRuntimeSeconds: 1,
+    });
+  }
+  database.prepare(`update durable_jobs set started_at = null, pid = null, pgid = null,
+    process_identity = null where id = 'unstarted'`).run();
+  const version = database.pragma("data_version", { simple: true });
+  const listed = await manager.list(root);
+  assert.deepEqual(listed.jobs.map(job => [job.id, job.status, job.processObservation.state]), [
+    ["unstarted", "running", "not_started"],
+    ["expired", "running", "alive"],
+  ]);
+  assert.equal(database.pragma("data_version", { simple: true }), version);
+  assert.deepEqual(readdirSync(join(root, "jobs", "meta")), []);
+  assert.deepEqual(signals, []);
+
+  const expired = await manager.status("expired", root);
+  assert.match(expired.error ?? "", /synthetic signal failure/);
+  assert.deepEqual(signals, ["SIGTERM"]);
+  assert.deepEqual(readdirSync(join(root, "jobs", "meta")), ["expired.launch"]);
 });
 
 test("deadline enforcement returns the latest unknown process observation", async (t) => {

@@ -223,6 +223,10 @@ export function decodeAgentRecord(value: unknown): LocalAgentRecord {
     effort: optionalString(record?.effort),
     providerSessionId: optionalString(record?.providerSessionId),
     status,
+    ...(record?.turnId === undefined ? {} : {
+      turnId: requiredInteger(record.turnId, "turnId"),
+      replayed: requiredBoolean(record.replayed, "replayed"),
+    }),
     latestResponse: typeof record?.latestResponse === "string" ? record.latestResponse : undefined,
     error: optionalContentString(record?.error),
     errorCode: optionalString(record?.errorCode),
@@ -321,6 +325,7 @@ function decodeEmptyParams(value: unknown): Record<string, never> {
 function decodeStartInput(value: unknown): StartLocalAgentInput {
   const record = asRecord(value);
   return {
+    requestId: record?.requestId === undefined ? undefined : requiredString(record.requestId, "requestId"),
     target: requiredString(record?.target, "target"),
     prompt: requiredContentString(record?.prompt, "prompt"),
     workspaceRoot: requiredString(record?.workspaceRoot, "workspaceRoot"),
@@ -339,6 +344,7 @@ function decodeContinueInput(value: unknown): { id: string; prompt: string; scop
     prompt: requiredContentString(record?.prompt, "prompt"),
     scope: decodeWorkspaceScope(record?.scope),
     ...(overrides ? { overrides: {
+      requestId: overrides.requestId === undefined ? undefined : requiredString(overrides.requestId, "requestId"),
       model: optionalString(overrides.model),
       effort: optionalString(overrides.effort),
       writeMode: decodeWriteMode(overrides.writeMode),

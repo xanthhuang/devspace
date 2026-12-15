@@ -24,6 +24,8 @@ export interface AgentTargetCatalogOutput {
 }
 
 export interface AgentReceiptOutput {
+  turnId?: number;
+  replayed?: boolean;
   id: string;
   status: AgentCommandStatus;
 }
@@ -75,7 +77,11 @@ export function presentAgentTargetCatalog(catalog: LocalAgentCatalog): AgentTarg
 }
 
 export function presentAgentReceipt(record: LocalAgentRecord): AgentReceiptOutput {
-  return { id: record.id, status: presentAgentStatus(record.status) };
+  return {
+    id: record.id,
+    status: presentAgentStatus(record.status),
+    ...(record.turnId === undefined ? {} : { turnId: record.turnId, replayed: record.replayed }),
+  };
 }
 
 export function presentAgentSummary(record: LocalAgentRecord): AgentSummaryOutput {
@@ -115,7 +121,8 @@ export function formatAgentTargetCatalog(catalog: AgentTargetCatalogOutput): str
 }
 
 export function formatAgentReceipt(receipt: AgentReceiptOutput): string {
-  return `<agent id="${escapeXmlAttribute(receipt.id)}" status="${receipt.status}"/>`;
+  const turn = receipt.turnId === undefined ? "" : ` turn-id="${receipt.turnId}" replayed="${receipt.replayed}"`;
+  return `<agent id="${escapeXmlAttribute(receipt.id)}" status="${receipt.status}"${turn}/>`;
 }
 
 export function formatAgentSummary(summary: AgentSummaryOutput): string {

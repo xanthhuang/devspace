@@ -495,6 +495,66 @@ try {
   await replacementDaemon.close();
 }
 
+// A v5 daemon can accept work between its idle hello and the conditional stop.
+const v5StateDir = join(root, "v5");
+await mkdir(v5StateDir);
+const v5Paths = localAgentDaemonPaths(v5StateDir);
+ensureLocalAgentDaemonSecret(v5Paths);
+const v5Methods: string[] = [];
+let v5Spawns = 0;
+const v5Server = createNetServer((socket) => {
+  let buffer = "";
+  socket.setEncoding("utf8");
+  socket.on("data", (chunk) => {
+    buffer += chunk;
+    const newline = buffer.indexOf("\n");
+    if (newline === -1) return;
+    const request = JSON.parse(buffer.slice(0, newline));
+    v5Methods.push(`${request.method}:${request.protocolVersion}`);
+    const response = { requestId: request.requestId, protocolVersion: 5 };
+    if (request.protocolVersion !== 5) {
+      socket.end(encodeLocalAgentDaemonResponse({
+        ...response, ok: false,
+        error: { code: "DAEMON_PROTOCOL_MISMATCH", message: "Expected v5.", retryable: false },
+      }));
+    } else if (request.method === "hello") {
+      const status = {
+        state: "ready", protocolVersion: 5, pid: process.pid, endpoint: v5Paths.endpoint,
+        startedAt: "now", activeTurns: 0, runtimeCount: 0, clientConnections: 1,
+      };
+      socket.end(encodeLocalAgentDaemonResponse({
+        ...response, ok: true, result: { status, configMatches: true },
+      }));
+    } else {
+      assert.equal(request.method, "daemon.stop");
+      assert.deepEqual(request.params, { ifIdle: true });
+      socket.end(encodeLocalAgentDaemonResponse({
+        ...response, ok: false,
+        error: { code: "DAEMON_UNAVAILABLE", message: "Daemon became busy.", retryable: true },
+      }));
+    }
+  });
+});
+await new Promise<void>((resolveListen, rejectListen) => {
+  v5Server.once("error", rejectListen);
+  v5Server.listen(v5Paths.endpoint, resolveListen);
+});
+try {
+  const v5Client = new LocalAgentClient({
+    stateDir: v5StateDir,
+    configRevision: CONFIG_REVISION,
+    spawnDaemon: () => { v5Spawns += 1; },
+  });
+  const busy = await v5Client.ensureReady();
+  assert.deepEqual(v5Methods, [`hello:${LOCAL_AGENT_DAEMON_PROTOCOL_VERSION}`, "hello:5", "daemon.stop:5"]);
+  assert.equal(v5Spawns, 0);
+  assert.ok(busy.isErr());
+  assert.equal(busy.error.code, "DAEMON_UNAVAILABLE");
+  assert.equal(busy.error.retryable, true);
+} finally {
+  await new Promise<void>((resolveClose) => v5Server.close(() => resolveClose()));
+}
+
 const replacementRaceStateDir = join(root, "upgrade-race-state");
 await mkdir(replacementRaceStateDir, { recursive: true });
 const replacementRacePaths = localAgentDaemonPaths(replacementRaceStateDir);

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { Result, type Result as BetterResult } from "better-result";
 import {
@@ -19,6 +20,8 @@ import {
 } from "./local-agent-targets.js";
 import {
   type AgentEventRecord,
+  type CreateLocalAgentRecordInput,
+  type LocalAgentRequest,
   type LocalAgentRecord,
   type LocalAgentStore,
   type LocalAgentTurnRecord,
@@ -40,17 +43,15 @@ import {
   type SubagentsConfig,
 } from "./local-agent-config.js";
 
-export interface StartLocalAgentInput {
+export interface StartLocalAgentInput extends RunOverrides {
   target: string;
   prompt: string;
   workspaceRoot: string;
   workspaceId?: string;
-  model?: string;
-  effort?: string;
-  writeMode?: LocalAgentWriteMode;
 }
 
 export interface RunOverrides {
+  requestId?: string;
   model?: string;
   effort?: string;
   writeMode?: LocalAgentWriteMode;
@@ -142,6 +143,11 @@ export class LocalAgentManager {
         input.workspaceId,
         "start",
       );
+      const request = requestIdentity(workspaceRoot, "run", input.target, input.prompt, input);
+      if (request) {
+        const replay = yield* manager.store.findRequestResult(request);
+        if (replay) return manager.replay(replay, input);
+      }
       const profiles = yield* Result.await(manager.loadProfilesResult(workspaceRoot, input.target));
       const target = resolveLocalAgentTarget(
         input.target,
@@ -169,19 +175,18 @@ export class LocalAgentManager {
       }
       yield* manager.providerEnabledResult(target.provider, target.name, "start");
       yield* manager.driverResult(target.provider, "start");
-      const record = yield* manager.store.createResult({
+      return manager.begin({
         workspaceId: input.workspaceId,
         workspaceRoot,
         profileName: target.name,
         provider: target.provider,
         model: target.model,
         effort: target.effort,
-      });
-      return manager.begin(record, input.prompt, {
+      }, input.prompt, {
         model: target.model,
         effort: target.effort,
         writeMode: input.writeMode,
-      }, input.workspaceId);
+      }, input.workspaceId, request);
     });
   }
 
@@ -197,11 +202,16 @@ export class LocalAgentManager {
       const record = yield* manager.store.getByIdResult(agentId);
       if (!record) return Result.err(agentNotFound(agentId));
       yield* manager.agentWorkspaceResult(record, scope, "continue");
+      const request = requestIdentity(record.workspaceRoot, "continue", agentId, prompt, overrides);
+      if (request) {
+        const replay = yield* manager.store.findRequestResult(request);
+        if (replay) return manager.replay(replay, scope);
+      }
       const profiles = yield* Result.await(manager.loadProfilesResult(record.workspaceRoot, record.profileName));
       yield* manager.profileForRecordResult(record, profiles);
       yield* manager.providerEnabledResult(record.provider, record.profileName, "continue");
       yield* manager.driverResult(record.provider, "continue", agentId);
-      return manager.begin(record, prompt, overrides, scope.workspaceId);
+      return manager.begin(record, prompt, overrides, scope.workspaceId, request);
     });
   }
 
@@ -305,36 +315,74 @@ export class LocalAgentManager {
     await this.pool.evictIdle(now);
   }
 
+  private replay(
+    record: LocalAgentRecord | "conflict",
+    scope: LocalAgentWorkspaceScope,
+  ): BetterResult<LocalAgentRecord, AgentConflictError | AgentScopeError> {
+    if (record === "conflict") {
+      return Result.err(new AgentConflictError({
+        code: "AGENT_CONFLICT",
+        operation: "replay",
+        retryable: false,
+        message: "Request ID conflict. This ID was already used with different input.",
+      }));
+    }
+    return this.agentWorkspaceResult(record, scope, "replay").map(() => record);
+  }
+
   private begin(
-    record: LocalAgentRecord,
+    target: LocalAgentRecord | CreateLocalAgentRecordInput,
     prompt: string,
     overrides: RunOverrides,
     workspaceId?: string,
-  ): BetterResult<LocalAgentRecord, AgentConflictError | AgentStoreError> {
-    if (this.activeTurns.has(record.id)) {
+    request?: LocalAgentRequest,
+  ): BetterResult<LocalAgentRecord, AgentConflictError | AgentStoreError | AgentScopeError> {
+    if ("id" in target && this.activeTurns.has(target.id)) {
+      if (request) {
+        const replay = this.store.findRequestResult(request);
+        if (replay.isErr()) return replay;
+        if (replay.value) return this.replay(replay.value, { workspaceId, workspaceRoot: target.workspaceRoot });
+      }
       return Result.err(new AgentConflictError({
         code: "AGENT_CONFLICT",
-        agentId: record.id,
+        agentId: target.id,
         operation: "continue",
         retryable: true,
-        message: `Agent ${record.id} already has a running turn.`,
+        message: `Agent ${target.id} already has a running turn.`,
       }));
     }
 
-    const begun = this.store.beginTurnResult(record.id, {
+    const input = {
       prompt,
-      model: overrides.model ?? record.model,
-      effort: overrides.effort ?? record.effort,
-    });
-    if (begun.isErr()) return begun;
+      model: overrides.model ?? target.model,
+      effort: overrides.effort ?? target.effort,
+    };
+    let record: LocalAgentRecord;
+    let turnId: number;
+    if (request) {
+      const claim = this.store.claimTurnResult(request, "id" in target ? target.id : target, input);
+      if (claim.isErr()) return claim;
+      if (claim.value === "conflict" || claim.value.replayed) {
+        return this.replay(claim.value, { workspaceId, workspaceRoot: target.workspaceRoot });
+      }
+      record = claim.value;
+      turnId = record.turnId!;
+    } else {
+      const agent = "id" in target ? Result.ok(target) : this.store.createResult(target);
+      if (agent.isErr()) return agent;
+      const begun = this.store.beginTurnResult(agent.value.id, input);
+      if (begun.isErr()) return begun;
+      record = begun.value.agent;
+      turnId = begun.value.turn.id;
+    }
     // Defer invocation until after the tracking entry is visible. This keeps
     // cleanup correct even if runTurn later gains a synchronous completion path.
     const turn = Promise.resolve().then(() => (
-      this.runTurn(begun.value.agent, begun.value.turn.id, prompt, overrides, workspaceId)
+      this.runTurn(record, turnId, prompt, overrides, workspaceId)
     ));
-    this.activeTurns.set(record.id, { turnId: begun.value.turn.id, completion: turn });
+    this.activeTurns.set(record.id, { turnId, completion: turn });
     void turn.catch(() => undefined);
-    return Result.ok(begun.value.agent);
+    return Result.ok(record);
   }
 
   private async runTurn(
@@ -857,5 +905,21 @@ function turnFailure(turn: LocalAgentTurnRecord): { code: string; message: strin
     code: turn.errorCode ?? "AGENT_FAILED",
     message: turn.error ?? "Subagent failed without an error message.",
     retryable: turn.errorRetryable ?? false,
+  };
+}
+
+function requestIdentity(
+  workspaceRoot: string,
+  operation: "run" | "continue",
+  target: string,
+  prompt: string,
+  { requestId, model, effort, writeMode }: RunOverrides,
+): LocalAgentRequest | undefined {
+  if (requestId === undefined) return undefined;
+  const payload = JSON.stringify([operation, target, prompt, model, effort, writeMode]);
+  return {
+    workspaceRoot,
+    idHash: createHash("sha256").update(requestId).digest("hex"),
+    fingerprint: createHash("sha256").update(payload).digest("hex"),
   };
 }

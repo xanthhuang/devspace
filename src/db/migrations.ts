@@ -67,6 +67,21 @@ const migrations: Migration[] = [
     name: "durable-job-coordination",
     up: migrateDurableJobCoordination,
   },
+  {
+    version: 13,
+    name: "local-agent-requests",
+    up(sqlite) {
+      sqlite.exec(`
+        create table local_agent_requests (
+          workspace_root text not null,
+          request_id_hash text not null,
+          fingerprint text not null,
+          turn_id integer not null unique references local_agent_turns(id),
+          primary key (workspace_root, request_id_hash)
+        );
+      `);
+    },
+  },
 ];
 
 const compatibleHistoricalMigrationNames = new Map<number, ReadonlySet<string>>([

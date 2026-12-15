@@ -338,24 +338,6 @@ export class DurableJobManager {
       if (!["running", "succeeded", "failed", "cancelled"].includes(options.status)) {
         throw new Error(`Invalid durable job status ${JSON.stringify(options.status)}.`);
       }
-    }
-    const observations = new Map<string, ProcessObservation>();
-    if (options.status !== undefined) {
-      const reconciliationConditions = ["workspace_root = ?", "status = 'running'"];
-      const reconciliationParameters: string[] = [canonicalRoot];
-      if (options.requestId !== undefined) {
-        reconciliationConditions.push("request_id = ?");
-        reconciliationParameters.push(options.requestId);
-      }
-      const runningRows = this.database.sqlite.prepare(`
-        select id from durable_jobs
-        where ${reconciliationConditions.join(" and ")}
-      `).all(...reconciliationParameters) as Array<{ id: string }>;
-      for (const row of runningRows) {
-        observations.set(row.id, await this.reconcileOne(row.id));
-      }
-    }
-    if (options.status !== undefined) {
       conditions.push("status = ?");
       parameters.push(options.status);
     }
@@ -368,8 +350,7 @@ export class DurableJobManager {
     const selected = rows.slice(0, limit);
     const jobs: DurableJobRecord[] = [];
     for (const row of selected) {
-      const observation = observations.get(row.id) ?? await this.reconcileOne(row.id);
-      jobs.push(this.authorizedRow(row.id, canonicalRoot, observation));
+      jobs.push(toRecord(row, await this.observeProcess(row)));
     }
     return { jobs, hasMore: rows.length > limit };
   }
@@ -544,6 +525,19 @@ export class DurableJobManager {
     for (const { id } of rows) {
       if (await this.consumeCompletionMarker(id)) this.notify(id);
     }
+  }
+
+  private async observeProcess(row: RawJobRow): Promise<ProcessObservation> {
+    const checkedAt = Date.now();
+    if (row.status !== "running" || row.started_at === null) return terminalObservation(row, checkedAt);
+    const match = await this.matchStoredIdentity(row);
+    if (match.state === "match") return { state: "alive", checkedAt, error: null };
+    if (match.state === "unknown") return { state: "unknown", checkedAt, error: match.error };
+    return {
+      state: "gone",
+      checkedAt,
+      error: match.state === "mismatch" ? "Stored process identity no longer matches the current PID." : null,
+    };
   }
 
   private async reconcileOne(id: string): Promise<ProcessObservation> {

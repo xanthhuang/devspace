@@ -11,7 +11,15 @@ import type {
 export type LocalAgentStatus = "starting" | "running" | "idle" | "error" | "stopped";
 export type LocalAgentTurnStatus = "running" | "completed" | "failed" | "stopped";
 
+export interface LocalAgentRequest {
+  workspaceRoot: string;
+  idHash: string;
+  fingerprint: string;
+}
+
 export interface LocalAgentRecord {
+  turnId?: number;
+  replayed?: boolean;
   id: string;
   workspaceId?: string;
   workspaceRoot: string;
@@ -431,6 +439,54 @@ export class LocalAgentStore {
     patch: Partial<Omit<LocalAgentRecord, "id" | "createdAt">>,
   ): BetterResult<LocalAgentRecord, AgentStoreError> {
     return storeResult("update", () => this.update(id, patch));
+  }
+
+  private findRequest(request: LocalAgentRequest): LocalAgentRecord | "conflict" | undefined {
+    const row = this.database.sqlite.prepare(
+      "select fingerprint, turn_id from local_agent_requests where workspace_root = ? and request_id_hash = ?",
+    ).get(request.workspaceRoot, request.idHash) as { fingerprint: string; turn_id: number } | undefined;
+    if (!row) return undefined;
+    if (row.fingerprint !== request.fingerprint) return "conflict";
+    const turn = this.getTurnById(row.turn_id);
+    const agent = turn && this.getById(turn.agentId);
+    if (!turn || !agent || agent.workspaceRoot !== request.workspaceRoot) {
+      throw new Error("Stored request has no matching workspace turn.");
+    }
+    // A follow-up may have replaced every result field on the session.
+    return {
+      ...agent,
+      turnId: turn.id,
+      replayed: true,
+      status: turn.status === "completed" ? "idle" : turn.status === "failed" ? "error" : turn.status,
+      latestResponse: turn.response,
+      error: turn.error,
+      errorCode: turn.errorCode,
+      errorRetryable: turn.errorRetryable,
+      updatedAt: turn.completedAt ?? turn.createdAt,
+    };
+  }
+
+  findRequestResult(request: LocalAgentRequest) {
+    return storeResult("find_request", () => this.findRequest(request));
+  }
+
+  claimTurnResult(
+    request: LocalAgentRequest,
+    target: string | CreateLocalAgentRecordInput,
+    input: BeginLocalAgentTurnInput,
+  ): BetterResult<LocalAgentRecord | "conflict", AgentStoreError> {
+    return storeResult("claim_turn", () => this.database.sqlite.transaction(() => {
+      // Recheck under the write lock, including after asynchronous profile resolution.
+      const existing = this.findRequest(request);
+      if (existing) return existing;
+      const agentId = typeof target === "string" ? target : this.create(target).id;
+      const { agent, turn } = this.beginTurn(agentId, input);
+      if (agent.workspaceRoot !== request.workspaceRoot) throw new Error("Request workspace mismatch.");
+      this.database.sqlite.prepare(
+        "insert into local_agent_requests (workspace_root, request_id_hash, fingerprint, turn_id) values (?, ?, ?, ?)",
+      ).run(request.workspaceRoot, request.idHash, request.fingerprint, turn.id);
+      return { ...agent, turnId: turn.id, replayed: false };
+    }).immediate());
   }
 
   beginTurn(agentId: string, input: BeginLocalAgentTurnInput): BegunLocalAgentTurn {

@@ -39,6 +39,9 @@ const readOnlyAnnotations = {
   openWorldHint: false,
 };
 
+const reconciliationNote =
+  "Reconciliation can update stored status, release a pending launch, or terminate an overdue process.";
+
 export function registerDurableJobTools(context: ToolRegistrationContext): void {
   const { server, workspaces, durableJobs } = context;
 
@@ -79,7 +82,7 @@ export function registerDurableJobTools(context: ToolRegistrationContext): void 
     "job_list",
     {
       title: "List durable jobs",
-      description: "List bounded durable job metadata for an authorized workspace root, optionally filtered by request ID or status.",
+      description: "List a bounded snapshot of stored job metadata for this workspace root, filtered by request ID or stored status. A running job may already be gone. process_observation reports the separate process check. Listing does not reconcile jobs.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
         request_id: z.string().min(1).max(128).optional().describe("Exact durable request ID."),
@@ -113,10 +116,10 @@ export function registerDurableJobTools(context: ToolRegistrationContext): void 
     "job_status",
     {
       title: "Get durable job status",
-      description: "Read the current status and terminal result of a durable job.",
+      description: `Reconcile a durable job and return its status and terminal result. ${reconciliationNote}`,
       inputSchema: jobIdentityInput(),
       outputSchema: jobStatusSchema,
-      annotations: readOnlyAnnotations,
+      annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, job_id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
@@ -129,7 +132,7 @@ export function registerDurableJobTools(context: ToolRegistrationContext): void 
     "job_logs",
     {
       title: "Read durable job logs",
-      description: "Read a bounded byte range or tail of a durable job's combined stdout and stderr log.",
+      description: `Reconcile the job before reading a bounded byte range or tail of its combined stdout and stderr log. ${reconciliationNote}`,
       inputSchema: {
         ...jobIdentityInput(),
         offset: z.number().int().nonnegative().optional().describe("Byte offset. Defaults to 0."),
@@ -144,7 +147,7 @@ export function registerDurableJobTools(context: ToolRegistrationContext): void 
         total_bytes: z.number().int().nonnegative(),
         has_more: z.boolean(),
       },
-      annotations: readOnlyAnnotations,
+      annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, job_id, offset, max_bytes, tail }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
@@ -161,7 +164,7 @@ export function registerDurableJobTools(context: ToolRegistrationContext): void 
     "job_wait",
     {
       title: "Wait for durable job",
-      description: "Wait for a completion event for at most 45 seconds and include a small terminal log tail.",
+      description: `Reconcile the job before and after waiting up to 45 seconds for completion. Include a small terminal log tail. ${reconciliationNote}`,
       inputSchema: {
         ...jobIdentityInput(),
         timeout_seconds: z.number().nonnegative().max(45).optional().describe("Bounded wait. Defaults to 25 seconds; maximum 45."),
@@ -171,7 +174,7 @@ export function registerDurableJobTools(context: ToolRegistrationContext): void 
         timed_out: z.boolean(),
         tail: z.string(),
       },
-      annotations: readOnlyAnnotations,
+      annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, job_id, timeout_seconds }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
