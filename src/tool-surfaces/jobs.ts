@@ -62,7 +62,9 @@ export function registerDurableJobTools(context: ToolRegistrationContext): void 
       outputSchema: jobStatusSchema,
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, command, working_directory, max_runtime_seconds, request_id, input_identity }) => {
+    async ({ workspace_id, command, working_directory, max_runtime_seconds, request_id, input_identity }, { _meta }) => {
+      const response = workspaces.checkGlobalInstructions(workspace_id, _meta);
+      if (response) return response;
       const workspace = await workspaces.getWorkspace(workspace_id);
       const cwd = await workspaces.resolveWorkingDirectory(workspace, working_directory);
       const job = await durableJobs.start({

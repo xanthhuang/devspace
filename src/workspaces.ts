@@ -1,3 +1,4 @@
+import { GlobalInstructions, readGlobalInstructions } from "./global-instructions.js";
 import { randomBytes } from "node:crypto";
 import type { Stats } from "node:fs";
 import { Result, type Result as BetterResult } from "better-result";
@@ -107,10 +108,26 @@ export class WorkspaceRegistry {
     Promise<BetterResult<void, ManagedWorktreeFeatureError>>
   >();
 
+  readonly globalInstructions?: GlobalInstructions;
+
   constructor(
     private readonly config: ServerConfig,
     private readonly store?: WorkspaceStore,
-  ) {}
+  ) {
+    if (config.toolMode === "codex" && process.env.DEVSPACE_GLOBAL_INSTRUCTIONS === "1") {
+      this.globalInstructions = new GlobalInstructions(config.agentDir);
+    }
+  }
+
+  checkGlobalInstructions(workspaceId: string, meta: unknown, cmd?: string) {
+    if (!this.globalInstructions) return;
+    // Check the handle without touching the session or restoring a pruned worktree.
+    const status = this.store?.getSession(workspaceId)?.status;
+    if (this.store ? status !== "active" && status !== "pruned" : !this.workspaces.has(workspaceId)) {
+      throw unavailableWorkspaceError(workspaceId);
+    }
+    return this.globalInstructions.check(workspaceId, meta, cmd);
+  }
 
   async openWorkspace(
     input: string | OpenWorkspaceInput,
@@ -586,7 +603,15 @@ export class WorkspaceRegistry {
     const resolvedRoot = (await tryRealpath(root)) ?? root;
     const loadedFiles: LoadedAgentsFile[] = [];
 
-    for (const file of loadProjectContextFiles({ cwd: root, agentDir })) {
+    if (this.globalInstructions) {
+      const { path, content } = readGlobalInstructions(agentDir);
+      loadedFiles.push({ path, content });
+      if (root === agentDir) return loadedFiles;
+    }
+
+    // Keep Pi's project discovery, but bypass its unbounded global file read.
+    for (const file of loadProjectContextFiles({ cwd: root, agentDir: this.globalInstructions ? root : agentDir })) {
+      if (this.globalInstructions && dirname(file.path) !== root) continue;
       const path = resolve(file.path);
       const source = initialAgentsFileSource(path, root, agentDir);
       if (!source) continue;

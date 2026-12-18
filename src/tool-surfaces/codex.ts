@@ -109,7 +109,9 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
       }),
       annotations: EDIT_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, patch }) => {
+    async ({ workspace_id, patch }, { _meta }) => {
+      const response = workspaces.checkGlobalInstructions(workspace_id, _meta);
+      if (response) return response;
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const applied = await runLoggedToolOperation(
@@ -208,7 +210,9 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       working_directory,
       yield_time_ms,
       max_output_tokens,
-    }) => {
+    }, { _meta }) => {
+      const response = workspaces.checkGlobalInstructions(workspace_id, _meta, cmd);
+      if (response) return response;
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const workingDirectory = working_directory;
@@ -310,7 +314,11 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       rows,
       yield_time_ms,
       max_output_tokens,
-    }) => {
+    }, { _meta }) => {
+      if (chars && chars !== "\u0003") {
+        const response = workspaces.checkGlobalInstructions(workspace_id, _meta);
+        if (response) return response;
+      }
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const sessionId = session_id;

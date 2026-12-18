@@ -553,6 +553,10 @@ function registerMcpSurface(
           ].filter(Boolean).join("\n"),
         },
       ];
+      const refresh = workspaces.globalInstructions?.bootstrap(
+        workspace.id, _meta, includeBootstrapContext && !workspaceReused, agentsFiles,
+      );
+      if (refresh) resultContent.push({ type: "text", text: refresh });
       logToolCall(config, {
         tool: "open_workspace",
         workspaceId: workspace.id,

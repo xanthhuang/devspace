@@ -197,12 +197,31 @@ Windows; the tool is not registered on BSD.
 
 ## Environment boundary
 
-Only two user-facing DevSpace environment variables remain:
-
 | Variable | Purpose |
 | --- | --- |
 | `DEVSPACE_CONFIG_DIR` | Bootstrap location for `config.jsonc`, `auth.json`, skills, and profiles. |
 | `DEVSPACE_OAUTH_OWNER_TOKEN` | Optional secret override for the owner token stored in `auth.json`. |
+| `DEVSPACE_GLOBAL_INSTRUCTIONS` | Set exactly `1` in the Mac server and CLI/daemon environments to enable global instruction refresh. |
+
+Use a trusted, regular `AGENTS.md` in the configured `skills.agentDir`. It must
+contain nonblank UTF-8 text, at most 28 KiB, and cannot be a symlink. Missing
+or invalid files block guarded operations and native resumes.
+
+On the Codex MCP surface, a fresh workspace bootstrap supplies the current
+file. DevSpace checks its SHA-256 before `exec_command`, `apply_patch`,
+`job_start`, and nonempty `write_stdin` except Ctrl-C. Reads, polling, job
+status and cancellation remain available. If the digest changes or is unknown,
+review the full returned text and reconsider the operation. Acknowledge with
+`exec_command` in the same workspace and conversation using exactly
+`: devspace-ack-instructions <64 lowercase hex digits>` with the returned
+digest. The server intercepts this command. Reissue the operation separately
+if appropriate. Reopening an existing handle does not acknowledge updates.
+
+Acknowledgements live in memory per workspace ID and `openai/session`, or per
+workspace ID when the session is absent. After a restart, existing handles
+need acknowledgement again. Native Claude and Codex resumes receive the file
+as a prompt prefix on first resume or after a change. Only successful turns
+update the in-memory provider session digest. Claude MCP is unchanged.
 
 Durable environment settings were removed in v1.1. Move existing deployment
 values to these JSONC keys:

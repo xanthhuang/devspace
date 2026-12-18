@@ -877,6 +877,8 @@ test("server shutdown waits for an active MCP tool call", async (t) => {
 });
 
 interface ServerFixture {
+  config: ServerConfig;
+  store: SqliteWorkspaceStore;
   client: Client;
   project: string;
 }
@@ -1065,7 +1067,7 @@ async function fixture(
     await rm(root, { recursive: true, force: true });
   });
 
-  return { client, project };
+  return { client, project, config, store };
 }
 
 async function git(cwd: string, args: string[]): Promise<void> {
@@ -1221,3 +1223,94 @@ function responseCard(result: Awaited<ReturnType<Client["callTool"]>>): Record<s
   assert.ok(card && typeof card === "object");
   return card as Record<string, unknown>;
 }
+
+test("Codex global instructions gate existing handles until explicit scoped acknowledgement", async (t) => {
+  const previous = process.env.DEVSPACE_GLOBAL_INSTRUCTIONS;
+  process.env.DEVSPACE_GLOBAL_INSTRUCTIONS = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.DEVSPACE_GLOBAL_INSTRUCTIONS;
+    else process.env.DEVSPACE_GLOBAL_INSTRUCTIONS = previous;
+  });
+  const { client, project, config, store } = await fixture(t, {
+    toolMode: "codex", uiEnabled: false,
+  });
+  const path = join(config.agentDir, "AGENTS.md");
+  const open = () => callOpen(client, project, "a");
+  const opened = structuredContent(await open());
+  const workspace_id = opened.workspace_id;
+  assert.match(JSON.stringify(opened.agents_files), /global instructions/);
+  const call = (name: string, args: Record<string, unknown>, scope = "a") =>
+    client.callTool({ name, arguments: { workspace_id, ...args },
+      ...(scope ? { _meta: { "openai/session": scope } } : {}) });
+  const exec = (cmd: string, scope?: string) => call("exec_command", { cmd }, scope);
+  const ack = (body: string) => ": devspace-ack-instructions " + createHash("sha256").update(body).digest("hex");
+  const text = (response: Awaited<ReturnType<typeof open>>) =>
+    (response.content as { text: string }[]).map(block => block.text).join("\n");
+  assert.match(text(await exec("printf ready")), /ready/);
+  assert.doesNotMatch(text(await open()), /global instructions/);
+  const { session_id } = structuredContent(await call("exec_command", { cmd: "sleep 15", yield_time_ms: 10 }));
+  const { job_id } = structuredContent(await call("job_start", { command: "sleep 15" }));
+  const body = "新".repeat(9556) + "END!";
+  assert.equal(Buffer.byteLength(body), 28 * 1024);
+  await writeFile(path, body);
+  const start = performance.now();
+  const denied = await exec("touch denied");
+  const message = text(denied);
+  t.diagnostic(`stale MCP response ${Buffer.byteLength(message)} bytes in ${(performance.now() - start).toFixed(2)} ms`);
+  assert.equal(denied.isError, true);
+  assert.ok(message.includes(body) && message.includes(ack(body)) && message.includes("executed=false"));
+  assert.ok(text(await open()).includes(body));
+  assert.equal((await exec("touch denied")).isError, true);
+  assert.equal((await call("apply_patch", { patch: "*** Begin Patch\n*** Add File: denied\n+bad\n*** End Patch" })).isError, true);
+  assert.equal((await call("job_start", { command: "touch denied" })).isError, true);
+  assert.equal((structuredContent(await call("job_list", {})).jobs as unknown[]).length, 1);
+  assert.equal((await call("write_stdin", { session_id, chars: "x" })).isError, true);
+  assert.equal(structuredContent(await call("write_stdin", { session_id, chars: "", yield_time_ms: 1 })).running, true);
+  assert.ok(!(await call("write_stdin", { session_id, chars: "\u0003" })).isError);
+  const status = structuredContent(await call("job_status", { job_id }));
+  assert.equal(status.status, "running", JSON.stringify(status));
+  assert.equal(structuredContent(await call("job_cancel", { job_id })).cancelled, true);
+  const latest = "new marker\n";
+  await writeFile(path, latest);
+  const stale = await exec(ack(body));
+  assert.equal(stale.isError, true);
+  assert.ok(text(stale).includes(latest));
+  assert.equal((await exec(ack(latest) + " ")).isError, true);
+  assert.match(text(await exec(ack(latest))), /executed=false/);
+  assert.match(text(await exec("printf resumed")), /resumed/);
+  await assert.rejects(access(join(project, "denied")), { code: "ENOENT" });
+  for (const scope of ["b", ""]) {
+    assert.equal((await exec("printf blocked", scope)).isError, true);
+    assert.ok(!(await exec(ack(latest), scope)).isError);
+    assert.match(text(await exec("printf allowed", scope)), /allowed/);
+  }
+  const second = structuredContent(await callOpen(client, project));
+  assert.ok(JSON.stringify(second.agents_files).includes("new marker"));
+  await writeFile(path, "changed again");
+  await exec(ack("changed again"), "");
+  assert.equal((await call("exec_command", { workspace_id: second.workspace_id, cmd: "true" }, "")).isError, true);
+  const restarted = new WorkspaceRegistry(config, store);
+  const legacy = restarted.checkGlobalInstructions(String(workspace_id), {});
+  assert.ok(legacy && "isError" in legacy && legacy.isError);
+  assert.match(text(legacy), /changed again/);
+  assert.equal(restarted.checkGlobalInstructions(String(workspace_id), {}, ack("changed again"))?.content[0]?.text.includes("acknowledged"), true);
+  assert.equal(restarted.checkGlobalInstructions(String(workspace_id), {}), undefined);
+  for (const invalid of ["", "  ", Buffer.from([0xff]), body + "x"]) {
+    await writeFile(path, invalid);
+    assert.equal((await exec("true")).isError, true);
+    assert.equal((await open()).isError, true);
+  }
+  await rm(path);
+  assert.equal((await exec("true")).isError, true);
+  assert.ok(!(await call("read", { path: "AGENTS.md" })).isError);
+  await symlink(join(project, "AGENTS.md"), path);
+  assert.equal((await exec("true")).isError, true);
+  assert.equal((await open()).isError, true);
+
+  const claude = await fixture(t, { toolMode: "claude", uiEnabled: false });
+  await rm(join(claude.config.agentDir, "AGENTS.md"));
+  assert.ok(!(await callOpen(claude.client, claude.project)).isError);
+  process.env.DEVSPACE_GLOBAL_INSTRUCTIONS = "true";
+  const disabled = new WorkspaceRegistry(config, store);
+  assert.equal(disabled.checkGlobalInstructions(String(workspace_id), {}), undefined);
+});

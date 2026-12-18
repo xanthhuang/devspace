@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Panic, Result, type Result as BetterResult } from "better-result";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { LocalAgentManager } from "./local-agent-manager.js";
@@ -474,6 +474,65 @@ const afterRotation = meteringStore.usageSummary({ provider: "codex" });
 assert.equal(afterRotation.totalCost, 0.5);
 assert.equal(afterRotation.recentRuns[0]?.complete, false);
 await meteringManager.close();
+
+const previousGlobal = process.env.DEVSPACE_GLOBAL_INSTRUCTIONS;
+process.env.DEVSPACE_GLOBAL_INSTRUCTIONS = "1";
+try {
+  const inputs: LocalAgentRunInput[] = [];
+  const nativeStore = new LocalAgentStore(join(root, "resume-state"));
+  const nativeManager = new LocalAgentManager({
+    store: nativeStore, agentDir: root, allowedRoots: [root], subagents,
+    pool: new LocalAgentRuntimePool(),
+    loadProfiles: async () => [],
+    drivers: (["claude", "codex"] as const).map(provider => ({
+      provider,
+      runtimeKey: context => context.agentId,
+      createRuntime: async () => Result.ok({
+        provider,
+        isAlive: () => true,
+        close: async () => {},
+        releaseSession: async () => {},
+        async run(input: LocalAgentRunInput) {
+          inputs.push(input);
+          if (input.prompt.endsWith("fail")) return Result.err(providerFailure("failed"));
+          return Result.ok({ provider, providerSessionId: "same-id", finalResponse: "ok", items: [] });
+        },
+      }),
+    })),
+  });
+  try {
+    for (const target of ["claude", "codex"]) {
+      const path = join(root, "AGENTS.md");
+      await writeFile(path, "marker A");
+      const { id } = unwrap(await nativeManager.start({ ...scope, target, prompt: "fresh" }));
+      const wait = (status: string) => waitFor(() => unwrap(nativeManager.get(id, scope)).status === status);
+      await wait("idle");
+      assert.equal(inputs.at(-1)?.prompt, "fresh");
+      const resume = async (prompt: string, status = "idle") => {
+        unwrap(await nativeManager.continue(id, prompt, {}, scope));
+        await wait(status);
+        assert.equal(nativeStore.listTurns(id).at(-1)?.prompt, prompt);
+        assert.equal(inputs.at(-1)?.providerSessionId, "same-id");
+        return inputs.at(-1)!.prompt;
+      };
+      assert.match(await resume("first"), /marker A\n\nfirst$/);
+      assert.equal(await resume("quiet"), "quiet");
+      await writeFile(path, "marker B");
+      assert.match(await resume("fail", "error"), /marker B\n\nfail$/);
+      assert.match(await resume("retry"), /marker B\n\nretry$/);
+      assert.equal(await resume("again"), "again");
+      const count = inputs.length;
+      await rm(path);
+      await resume("invalid", "error");
+      assert.equal(inputs.length, count);
+    }
+  } finally {
+    await nativeManager.close();
+  }
+} finally {
+  if (previousGlobal === undefined) delete process.env.DEVSPACE_GLOBAL_INSTRUCTIONS;
+  else process.env.DEVSPACE_GLOBAL_INSTRUCTIONS = previousGlobal;
+}
 
 const shuttingDown = unwrap(await manager.start({
   target: "reviewer",

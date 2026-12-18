@@ -1,8 +1,10 @@
+import { invalidGlobalInstructions, readGlobalInstructions } from "./global-instructions.js";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { Result, type Result as BetterResult } from "better-result";
 import {
   AgentConflictError,
+  AgentProviderExecutionError,
   AgentScopeError,
   AgentStoreError,
   AgentTargetError,
@@ -99,6 +101,7 @@ interface ActiveLocalAgentTurn {
  * persists the result.
  */
 export class LocalAgentManager {
+  private readonly sessionInstructions = new Map<string, string>();
   private readonly store: LocalAgentStore;
   private readonly drivers = new Map<LocalAgentProvider, LocalAgentDriver>();
   private readonly pool: LocalAgentRuntimePool;
@@ -458,10 +461,29 @@ export class LocalAgentManager {
           if (updated.isErr()) throw updated.error;
         },
       };
+      let runInput = input.value;
+      let deliveredDigest: string | undefined;
+      if (process.env.DEVSPACE_GLOBAL_INSTRUCTIONS === "1" && record.providerSessionId
+        && (record.provider === "codex" || record.provider === "claude")) {
+        let current;
+        try {
+          current = readGlobalInstructions(this.agentDir);
+        } catch {
+          throw new AgentProviderExecutionError({
+            code: "PROVIDER_EXECUTION_ERROR", provider: record.provider, operation: "run",
+            retryable: false, message: invalidGlobalInstructions,
+          });
+        }
+        const key = JSON.stringify([record.provider, record.providerSessionId]);
+        if (this.sessionInstructions.get(key) !== current.digest) {
+          runInput = { ...runInput, prompt: `Global AGENTS.md:\n${current.content}\n\n${runInput.prompt}` };
+          deliveredDigest = current.digest;
+        }
+      }
       const result = await this.pool.run(
         generation ? generationBoundDriver(runDriver, generation) : runDriver,
         context,
-        input.value,
+        runInput,
         callbacks,
       );
       if (result.isErr()) {
@@ -488,6 +510,9 @@ export class LocalAgentManager {
         response: runResult.finalResponse,
       }, this.terminalEventsEnabled);
       if (updated.isErr()) throw updated.error;
+      if (deliveredDigest && providerSessionId) {
+        this.sessionInstructions.set(JSON.stringify([record.provider, providerSessionId]), deliveredDigest);
+      }
       this.notifyTerminalEvent(updated.value.event);
       this.log("info", "agent_run_completed", {
         provider: updated.value.agent.provider,
