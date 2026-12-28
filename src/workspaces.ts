@@ -9,6 +9,7 @@ import type {
   WorkspaceStore,
 } from "./workspace-store.js";
 import { mkdir, opendir, readFile, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import type { ServerConfig } from "./config.js";
@@ -22,6 +23,7 @@ import {
 import {
   AccessDeniedError,
   assertAllowedPath,
+  expandHomePath,
   isPathInsideRoot,
   resolveCanonicalAllowedPath,
   resolvePathInsideCanonicalRoot,
@@ -253,7 +255,8 @@ export class WorkspaceRegistry {
   }
 
   private async conversationProjectKey(input: OpenWorkspaceInput): Promise<string> {
-    return resolveCanonicalAllowedPath(input.path, process.cwd(), this.config.allowedRoots);
+    const path = (input.mode ?? "checkout") === "checkout" ? expandHomePath(input.path) : input.path;
+    return resolveCanonicalAllowedPath(path, process.cwd(), this.config.allowedRoots);
   }
 
   private conversationCheckoutTargetKey(projectKey: string): string {
@@ -263,7 +266,7 @@ export class WorkspaceRegistry {
   private async reusedWorkspaceContext(workspace: Workspace): Promise<WorkspaceContext> {
     workspace.agentProfiles = await loadLocalAgentProfiles(this.config, workspace.root);
     const agentsFiles = await this.loadInitialAgentsFiles(workspace.root);
-    const availableAgentsFiles = await this.findAvailableAgentsFiles(workspace.root, agentsFiles);
+    const availableAgentsFiles = await this.findAvailableAgentsFiles(workspace, agentsFiles);
 
     return {
       workspace,
@@ -527,7 +530,7 @@ export class WorkspaceRegistry {
     });
     this.rememberWorkspace(workspace);
     const agentsFiles = await this.loadInitialAgentsFiles(workspace.root);
-    const availableAgentsFiles = await this.findAvailableAgentsFiles(workspace.root, agentsFiles);
+    const availableAgentsFiles = await this.findAvailableAgentsFiles(workspace, agentsFiles);
 
     return {
       workspace,
@@ -633,9 +636,17 @@ export class WorkspaceRegistry {
   }
 
   private async findAvailableAgentsFiles(
-    root: string,
+    workspace: Workspace,
     loadedFiles: LoadedAgentsFile[],
   ): Promise<AvailableAgentsFile[]> {
+    if (
+      this.globalInstructions &&
+      workspace.mode === "checkout" &&
+      workspace.canonicalRoot === (await tryRealpath(homedir()))
+    ) {
+      return [];
+    }
+
     const loadedPaths = new Set(loadedFiles.map((file) => resolve(file.path)));
     const loadedRealPaths = new Set<string>();
     for (const file of loadedFiles) {
@@ -644,7 +655,7 @@ export class WorkspaceRegistry {
     }
     const discovered: AvailableAgentsFile[] = [];
 
-    await walkWorkspace(root, async (path, entry) => {
+    await walkWorkspace(workspace.root, async (path, entry) => {
       if (!entry.isFile()) return;
       if (!CONTEXT_FILE_NAMES.has(entry.name)) return;
       if (loadedPaths.has(path)) return;

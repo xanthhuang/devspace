@@ -49,6 +49,53 @@ test("a checkout exposes initial and nested instruction context", async (t) => {
 
 });
 
+test("new and reused home checkouts skip nested discovery while explicit children retain it", {
+  skip: platform() === "win32",
+}, async (t) => {
+  const { root, outsideRoot, config } = await fixture(t);
+  const home = join(outsideRoot, "home");
+  await symlink(root, home, "dir");
+  const previousHome = process.env.HOME;
+  const previousOptIn = process.env.DEVSPACE_GLOBAL_INSTRUCTIONS;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousOptIn === undefined) delete process.env.DEVSPACE_GLOBAL_INSTRUCTIONS;
+    else process.env.DEVSPACE_GLOBAL_INSTRUCTIONS = previousOptIn;
+  });
+  process.env.HOME = home;
+  process.env.DEVSPACE_GLOBAL_INSTRUCTIONS = "1";
+  await writeFile(join(outsideRoot, "AGENTS.md"), "global instructions\n");
+  const child = join(root, "nested");
+  await mkdir(join(child, "deep"));
+  const nested = join(child, "deep", "AGENTS.md");
+  await writeFile(nested, "deep instructions\n");
+
+  const store = new SqliteWorkspaceStore(join(outsideRoot, "state"));
+  t.after(() => store.close());
+  const registry = new WorkspaceRegistry({ ...config, toolMode: "codex", agentDir: outsideRoot }, store);
+  const options = { conversationScopeId: "home-test" };
+  for (const reused of [false, true]) {
+    const opened = await registry.openWorkspace(root, options);
+    assert.equal(opened.workspaceReused, reused);
+    assert.deepEqual(opened.agentsFiles.map((file) => file.content), ["global instructions\n", "root instructions\n"]);
+    assert.deepEqual(opened.availableAgentsFiles, []);
+  }
+  const project = await registry.openWorkspace(child, options);
+  assert.deepEqual(project.availableAgentsFiles, [{ path: nested }]);
+
+  process.env.HOME = join(outsideRoot, "missing");
+  const withoutHome = await registry.openWorkspace(child, { conversationScopeId: "missing-home" });
+  assert.deepEqual(withoutHome.availableAgentsFiles, [{ path: nested }]);
+
+  process.env.HOME = root;
+  const scope = { conversationScopeId: "tilde-home" };
+  const tilde = await registry.openWorkspace("~", scope);
+  const absolute = await registry.openWorkspace(root, scope);
+  assert.equal(absolute.workspaceReused, true);
+  assert.equal(absolute.workspace.id, tilde.workspace.id);
+});
+
 test("global instruction symlinks may target user-managed files outside agentDir", {
   skip: platform() === "win32",
 }, async (t) => {
