@@ -12,6 +12,7 @@ import {
   SqliteWorkspaceStore,
   type WorkspaceStoreError,
 } from "./workspace-store.js";
+import { formatPathForPrompt } from "./skills.js";
 import { WorkspaceRegistry } from "./workspaces.js";
 import { writeTestDevspaceConfig } from "./test-support/config.test.js";
 
@@ -320,6 +321,42 @@ test("persisted symlink roots cannot restore outside allowed roots", async (t) =
 
   const registry = new WorkspaceRegistry(context.config, store);
   await assert.rejects(() => registry.getWorkspace(session.id), /outside allowed roots/);
+});
+
+test("advertised home skill paths stay within the loaded skill", {
+  skip: platform() === "win32",
+}, async (t) => {
+  const { registry, root, outsideRoot } = await fixture(t);
+  const originalHome = process.env.HOME;
+  process.env.HOME = outsideRoot;
+  t.after(() => {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+  });
+
+  const dir = join(outsideRoot, ".agents", "skills", "home-skill");
+  const file = join(dir, "SKILL.md");
+  const resource = join(dir, "reference.md");
+  const outside = join(outsideRoot, "private.md");
+  await mkdir(dir, { recursive: true });
+  await writeFile(file, "---\nname: home-skill\ndescription: Home skill fixture.\n---\nInstructions\n");
+  await writeFile(resource, "reference");
+  await writeFile(outside, "private");
+  await symlink(outside, join(dir, "escape"));
+
+  const { workspace } = await registry.openWorkspace(root);
+  const skill = workspace.skills.find((entry) => entry.name === "home-skill");
+  assert.ok(skill);
+  const advertised = formatPathForPrompt(skill.filePath);
+  assert.equal(advertised, "~/.agents/skills/home-skill/SKILL.md");
+  const read = (path: string) => registry.resolveReadPath(workspace, path);
+  assert.equal((await read(advertised)).absolutePath, await realpath(file));
+  assert.equal((await read(file)).absolutePath, await realpath(file));
+  assert.equal((await read(formatPathForPrompt(resource))).absolutePath, await realpath(resource));
+  await assert.rejects(read(formatPathForPrompt(join(dir, "escape"))), /outside allowed roots/);
+  await assert.rejects(read(outside), /outside allowed roots/);
+  assert.equal((await read("~/private.md")).absolutePath, join(await realpath(root), "~", "private.md"));
+  assert.equal((await read("nested/file.txt")).absolutePath, await realpath(join(root, "nested/file.txt")));
 });
 
 test("workspace cache evicts old contexts without losing advertised skill reads", async (t) => {

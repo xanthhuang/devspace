@@ -431,26 +431,26 @@ export class WorkspaceRegistry {
   }
 
   async resolveReadPath(workspace: Workspace, inputPath: string): Promise<WorkspaceReadPath> {
-    try {
-      return {
-        absolutePath: await this.resolvePath(workspace, inputPath),
-      };
-    } catch (workspaceError) {
-      const skillRead = resolveSkillReadPath(
-        workspace.skills,
-        inputPath,
-      );
-      if (!skillRead) throw workspaceError;
-
-      return {
-        absolutePath: await resolveCanonicalAllowedPath(
-          skillRead.absolutePath,
-          workspace.root,
-          [skillRead.skill.baseDir],
-        ),
-        skillRead,
-      };
+    let skillRead = inputPath.startsWith("~/")
+      ? resolveSkillReadPath(workspace.skills, inputPath)
+      : undefined;
+    if (!skillRead) {
+      try {
+        return { absolutePath: await this.resolvePath(workspace, inputPath) };
+      } catch (workspaceError) {
+        skillRead = resolveSkillReadPath(workspace.skills, inputPath);
+        if (!skillRead) throw workspaceError;
+      }
     }
+
+    return {
+      absolutePath: await resolveCanonicalAllowedPath(
+        skillRead.absolutePath,
+        workspace.root,
+        [skillRead.skill.baseDir],
+      ),
+      skillRead,
+    };
   }
 
   async resolveWorkingDirectory(workspace: Workspace, workingDirectory: string | undefined): Promise<string> {
