@@ -18,6 +18,12 @@ import type {
 
 type ClaudePermissionMode = "default" | "acceptEdits" | "bypassPermissions" | "plan" | "dontAsk" | "auto";
 
+function claudeMemorySettings(profileName?: string) {
+  return profileName === "claude-review" || profileName === "claude-review-high"
+    ? { autoMemoryEnabled: false }
+    : {};
+}
+
 const CLAUDE_ALLOW_UNSANDBOXED_WINDOWS_ENV = "DEVSPACE_CLAUDE_ALLOW_UNSANDBOXED_WINDOWS";
 
 const CLAUDE_WORKSPACE_ALLOWED_TOOLS = [
@@ -81,6 +87,7 @@ class AsyncInputQueue<T> implements AsyncIterable<T> {
 export class ClaudeQueryRuntime implements LocalAgentRuntime {
   readonly provider: LocalAgentProvider = "claude";
   private readonly iterator: AsyncIterator<unknown>;
+  private readonly memorySettings: Record<string, unknown>;
   private alive = true;
   private closed = false;
   private providerSessionId?: string;
@@ -92,6 +99,7 @@ export class ClaudeQueryRuntime implements LocalAgentRuntime {
     private readonly allowUnsandboxedWindows = false,
   ) {
     this.providerSessionId = context.providerSessionId;
+    this.memorySettings = claudeMemorySettings(context.profileName);
     this.iterator = query[Symbol.asyncIterator]();
   }
 
@@ -115,6 +123,7 @@ export class ClaudeQueryRuntime implements LocalAgentRuntime {
           input.writeMode,
           this.allowUnsandboxedWindows,
         );
+        Object.assign(flagSettings, this.memorySettings);
         if (input.effort) {
           Object.assign(flagSettings, {
             alwaysThinkingEnabled: true,
@@ -230,7 +239,8 @@ export class ClaudeLocalAgentDriver implements LocalAgentDriver {
 
   runtimeKey(context: LocalAgentRuntimeContext): string {
     const authority = context.writeMode === "full_access" ? "full_access" : "restricted";
-    return `claude:${context.agentId}:${authority}`;
+    const profile = context.profileName ? `:${context.profileName}` : "";
+    return `claude:${context.agentId}:${authority}${profile}`;
   }
 
   async createRuntime(context: LocalAgentRuntimeContext) {
@@ -314,7 +324,7 @@ export function claudeQueryOptions(
       ? {}
       : { allowedTools: [...CLAUDE_WORKSPACE_ALLOWED_TOOLS] }),
     sandbox: authority.sandbox,
-    settings: authority.settings,
+    settings: { ...authority.settings, ...claudeMemorySettings(context.profileName) },
     ...(input.writeMode === "full_access" ? { allowDangerouslySkipPermissions: true } : {}),
     env: claudeCommandEnvironment(env),
     ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),

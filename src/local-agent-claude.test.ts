@@ -9,6 +9,7 @@ import {
 import { createLocalAgentDrivers } from "./local-agent-adapters.js";
 import { subagentsConfigSchema } from "./local-agent-config.js";
 import type { LocalAgentRuntimeContext } from "./local-agent-runtime.js";
+import { LocalAgentRuntimePool } from "./local-agent-runtime-pool.js";
 
 class FakeClaudeQuery implements ClaudeQueryLike, AsyncIterator<unknown> {
   private readonly iterator: AsyncIterator<ClaudeUserMessage>;
@@ -180,6 +181,48 @@ assert.equal(query?.closeCount, 1);
 const coldRuntime = await driver.createRuntime({ ...context, providerSessionId: "cold_session" });
 assert.equal(coldRuntime.isOk(), true);
 assert.equal(lastOptions?.resume, "cold_session");
+
+// Reuse the same driver and agent ID across roles, including both directions
+// across the review boundary. Only restricted modes may share a query.
+const pool = new LocalAgentRuntimePool();
+const launches: Array<{ options: Record<string, unknown>; query: FakeClaudeQuery }> = [];
+const pooledDriver = new ClaudeLocalAgentDriver(({ options, prompt }) => {
+  const query = new FakeClaudeQuery(prompt);
+  launches.push({ options, query });
+  return query;
+});
+for (const [profileName, review] of [
+  [undefined, false],
+  ["claude-review", true],
+  ["claude-implement", false],
+  ["claude-review-high", true],
+  ["claude-review-high-extra", false],
+  ["Claude-review", false],
+  ["unknown", false],
+] as const) {
+  const start = launches.length;
+  for (const writeMode of ["read_only", "allowed", "full_access", "read_only"] as const) {
+    const result = await pool.run(pooledDriver, { ...context, profileName, writeMode }, {
+      workspaceRoot: context.workspaceRoot, writeMode,
+      prompt: review ? "inspect" : "claude-review claude-review-high",
+    });
+    if (result.isErr()) throw result.error;
+  }
+  const created = launches.slice(start);
+  assert.equal(created.length, 2);
+  assert.deepEqual(created[0].query.permissionModes, ["dontAsk", "dontAsk", "dontAsk"]);
+  assert.deepEqual(created[1].query.permissionModes, ["bypassPermissions"]);
+  assert.deepEqual(created[0].query.flagSettings.map(s => s.permissions), [
+    readOnlySettings.permissions, allowedSettings.permissions, readOnlySettings.permissions,
+  ]);
+  for (const { options, query } of created) {
+    for (const settings of [options.settings as Record<string, unknown>, ...query.flagSettings]) {
+      if (review) assert.equal(settings.autoMemoryEnabled, false);
+      else assert.equal(Object.hasOwn(settings, "autoMemoryEnabled"), false);
+    }
+  }
+}
+await pool.close();
 
 assert.equal(claudeUnsandboxedWindowsEnabled({}, "win32"), false);
 assert.equal(

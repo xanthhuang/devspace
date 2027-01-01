@@ -445,6 +445,7 @@ export class LocalAgentManager {
       const context: LocalAgentRuntimeContext = {
         agentId: record.id,
         provider: driver.value.provider,
+        profileName: profile.value?.provider === record.provider ? profile.value.name : undefined,
         workspaceRoot,
         providerSessionId: record.providerSessionId,
         writeMode: input.value.writeMode,

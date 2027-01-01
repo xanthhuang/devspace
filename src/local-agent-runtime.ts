@@ -34,6 +34,7 @@ export interface LocalAgentRunCallbacks {
 export interface LocalAgentRuntimeContext {
   agentId: string;
   provider: LocalAgentProvider;
+  profileName?: string;
   workspaceRoot: string;
   providerSessionId?: string;
   writeMode?: LocalAgentWriteMode;
